@@ -1,10 +1,12 @@
-// Pure view logic: catalog in, HTML strings and summaries out. No DOM, no
-// fetch, so it runs under `node --test` (web/view.test.mjs). Every value from
-// the catalog goes through esc() — names and URLs come from HostMan, from
-// whoever added a custom app, and from other apps' manifests, not from us.
+// Pure view logic: apps in, HTML strings and summaries out. No DOM, no fetch,
+// so it runs under `node --test` (web/view.test.mjs). Every value goes through
+// esc(): names and URLs come from whoever added an app and from other apps'
+// pages and manifests, not from us.
 //
-// The catalog here is /api/catalog's body plus `custom`: the apps from
-// /api/custom-apps, which have no host and no health.
+// The apps are /api/custom-apps' list. A host is not stored anywhere: it is
+// the host name in an app's address, so apps group themselves. Each app's
+// health is "up", "down" or "unknown" (not checked yet), from HomeApps' own
+// check of the app's address.
 
 const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
 
@@ -30,15 +32,35 @@ export function hue(name) {
   return h % 360
 }
 
-// The heading of the custom apps' section and card.
-export const CUSTOM_TITLE = 'My apps'
-
-function hostedApps(catalog) {
-  return (catalog?.hosts || []).flatMap((h) => h.apps.map((a) => ({ ...a, host: h.name })))
+// The host an app lives on and the port it answers at, read from its address.
+export function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^\[|\]$/g, '')
+  } catch {
+    return ''
+  }
 }
 
-export function allApps(catalog) {
-  return [...(catalog?.custom || []).map((a) => ({ ...a, host: '' })), ...hostedApps(catalog)]
+export function portOf(url) {
+  try {
+    const u = new URL(url)
+    return Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
+  } catch {
+    return 0
+  }
+}
+
+// Apps grouped by host: the host the launcher itself is on first (selfHost,
+// the page's own host name), then the rest by name. Apps keep their order.
+export function groupByHost(apps, selfHost = '') {
+  const groups = new Map()
+  for (const app of apps || []) {
+    const name = hostOf(app.url) || 'other'
+    if (!groups.has(name)) groups.set(name, { name, apps: [] })
+    groups.get(name).apps.push(app)
+  }
+  const self = String(selfHost).toLowerCase()
+  return [...groups.values()].sort((a, b) => (b.name === self) - (a.name === self) || a.name.localeCompare(b.name))
 }
 
 function plural(n, word) {
@@ -46,42 +68,26 @@ function plural(n, word) {
 }
 
 // The line under the title: how much there is and whether anything is wrong.
-// Health is HostMan's; custom apps are counted but have none.
-export function summary(catalog) {
-  const apps = hostedApps(catalog)
-  const custom = (catalog?.custom || []).length
-  const hosts = (catalog?.hosts || []).filter((h) => h.apps.length > 0).length
-  const down = apps.filter((a) => a.health === 'down')
-  if (apps.length === 0) {
-    return { text: custom ? plural(custom, 'custom app') : 'No apps yet', health: 'unknown' }
-  }
-  const base = `${plural(apps.length, 'app')} on ${plural(hosts, 'host')}${custom ? ` + ${custom} custom` : ''}`
+// Its dot is green only when every app answers, amber as soon as one doesn't.
+export function summary(apps) {
+  const list = apps || []
+  if (list.length === 0) return { text: 'No apps yet', health: 'unknown' }
+  const base = `${plural(list.length, 'app')} on ${plural(groupByHost(list).length, 'host')}`
+  const down = list.filter((a) => a.health === 'down')
   if (down.length === 1) return { text: `${base} · ${down[0].name} not responding`, health: 'down' }
   if (down.length > 1) return { text: `${base} · ${down.length} not responding`, health: 'down' }
-  if (apps.every((a) => a.health === 'up')) return { text: `${base} · all healthy`, health: 'up' }
+  if (list.every((a) => a.health === 'up')) return { text: `${base} · all healthy`, health: 'up' }
   return { text: base, health: 'unknown' }
 }
 
 // Search matches app or host names, every word anywhere, case-insensitively,
-// so "pi5 va" finds SAND Vault on pi5.
-// A custom app matches on its name and its address's host.
-export function filter(catalog, query) {
+// so "pi5 va" finds SAND Vault on pi5.local.
+export function filter(apps, query) {
   const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean)
-  const matches = (hay) => words.every((w) => hay.toLowerCase().includes(w))
-  const hosts = (catalog?.hosts || []).map((h) => ({
-    ...h,
-    apps: h.apps.filter((a) => matches(`${a.name} ${h.name}`)),
-  }))
-  const custom = (catalog?.custom || []).filter((a) => matches(`${a.name} ${hostOf(a.url)}`))
-  return { ...catalog, hosts: hosts.filter((h) => h.apps.length > 0), custom }
-}
-
-function hostOf(url) {
-  try {
-    return new URL(url).host
-  } catch {
-    return ''
-  }
+  return (apps || []).filter((a) => {
+    const hay = `${a.name} ${hostOf(a.url)}`.toLowerCase()
+    return words.every((w) => hay.includes(w))
+  })
 }
 
 // What someone typed into the address field, made into the absolute URL the
@@ -95,11 +101,15 @@ export function normalizeAddress(input) {
   return 'http://' + s.replace(/^\/+/, '')
 }
 
-// An app's icon: its picture when it has one, else its monogram tile. small
-// is the row size on the Hosts page and in the edit dialog.
+const HEALTH = { up: 'healthy', down: 'not responding', unknown: 'not checked yet' }
+const healthOf = (app) => (HEALTH[app.health] ? app.health : 'unknown')
+
+// An app's icon: its picture when it has one, else its monogram tile, with
+// its health dot when the app has a health (a scan's finds and the dialog's
+// preview don't). small is the row size on the Hosts page and in the dialogs.
 export function iconHTML(app, small) {
   const cls = small ? ' icon--sm' : ''
-  const dot = app.health ? `<span class="dot dot--${esc(app.health)}"></span>` : ''
+  const dot = app.health ? `<span class="dot dot--${healthOf(app)}"></span>` : ''
   if (app.icon) {
     const bg = HEX.test(app.color || '') ? ` style="--tile-bg:${app.color}"` : ''
     return `<span class="icon icon--img${cls}"${bg}><img src="${esc(app.icon)}" alt="" loading="lazy">${dot}</span>`
@@ -107,16 +117,14 @@ export function iconHTML(app, small) {
   return `<span class="icon${cls}" style="--hue:${hue(app.name)}" aria-hidden="true">${esc(monogram(app.name))}${dot}</span>`
 }
 
-const healthWord = { up: 'healthy', down: 'not responding', unknown: 'status unknown' }
-
 function tileHTML(app) {
-  const label = app.health ? `${app.name}, ${healthWord[app.health] || healthWord.unknown}` : app.name
+  const label = app.health ? `${app.name}, ${HEALTH[healthOf(app)]}` : app.name
   return `<a class="tile" href="${esc(app.url)}" data-app="${esc(app.id)}" target="_blank" rel="noopener"
     aria-label="${esc(label)}">${iconHTML(app, false)}<span class="tile__name">${esc(app.name)}</span></a>`
 }
 
-// A custom app's tile while My apps is being edited: tapping it opens the
-// edit dialog instead of the app.
+// An app's tile while the grid is being edited: tapping it opens the edit
+// dialog instead of the app.
 function editTileHTML(app) {
   return `<button type="button" class="tile tile--edit" data-action="edit-app" data-id="${esc(app.id)}"
     aria-label="${esc(`Edit ${app.name}`)}">${iconHTML(app, false)}<span class="tile__name">${esc(app.name)}</span></button>`
@@ -124,89 +132,72 @@ function editTileHTML(app) {
 
 const addButton = (label) => `<button type="button" class="link" data-action="add-app">${label}</button>`
 
-function customSectionHTML(apps, editing) {
-  if (apps.length === 0) return ''
+// A button that opens the discover dialog. With a host it scans that host at
+// once; without, it asks which.
+const discoverButton = (label, host = '') =>
+  `<button type="button" class="link" data-action="discover"${host ? ` data-host="${esc(host)}"` : ''}>${label}</button>`
+
+// The apps grid, one section per host. editing turns the tiles into edit
+// buttons. selfHost is the host the launcher is on: the one to scan first.
+export function appsHTML(apps, query, editing = false, selfHost = '') {
+  const shown = groupByHost(filter(apps, query), selfHost)
+  if (shown.length === 0) {
+    if (query) return `<p class="empty">Nothing matches “${esc(query)}”.</p>`
+    const scan = selfHost ? discoverButton(`Discover the apps on ${esc(selfHost)}`, selfHost) : discoverButton('Discover the apps on a host')
+    return `<p class="empty">No apps yet.<br>${scan},<br>or ${addButton('add any web address')} yourself.</p>`
+  }
   const toggle = `<button type="button" class="link" data-action="toggle-edit" aria-pressed="${editing}">${editing ? 'Done' : 'Edit'}</button>`
+  const actions = `<span class="section__actions">${toggle}${editing ? '' : addButton('Add') + discoverButton('Discover')}</span>`
   const hint = editing ? '<p class="section__hint">Tap an app to change its name, address or icon, or to remove it.</p>' : ''
-  return `<section class="section"><div class="section__head"><h2>${CUSTOM_TITLE}</h2>
-    <span class="section__actions">${toggle}${editing ? '' : addButton('Add')}</span></div>${hint}
-    <div class="grid">${apps.map(editing ? editTileHTML : tileHTML).join('')}</div></section>`
+  return shown.map((h, i) => `<section class="section"><div class="section__head"><h2>${esc(h.name)}${countHTML(h.apps)}</h2>${i === 0 ? actions : ''}</div>${i === 0 ? hint : ''}
+      <div class="grid">${h.apps.map(editing ? editTileHTML : tileHTML).join('')}</div></section>`).join('') +
+    (query ? '' : `<p class="about">${discoverButton('Discover apps on a host')}<br>or ${addButton('add any web address')}.</p>`)
 }
 
-// The apps grid. editing turns the custom apps' tiles into edit buttons.
-export function appsHTML(catalog, query, editing = false) {
-  const shown = filter(catalog, query)
-  if (shown.hosts.length === 0 && shown.custom.length === 0) {
-    return query
-      ? `<p class="empty">Nothing matches “${esc(query)}”.</p>`
-      : `<p class="empty">No apps with an address to open yet.<br>Deploy one in ${hostmanLink(catalog, 'HostMan')} and it shows up here,<br>or ${addButton('add any web address')} yourself.</p>`
-  }
-  return customSectionHTML(shown.custom, editing) + shown.hosts.map((h) => {
-    const up = h.apps.filter((a) => a.health === 'up').length
-    const countCls = up === h.apps.length ? ' section__count--ok' : h.apps.some((a) => a.health === 'down') ? ' section__count--bad' : ''
-    return `<section class="section"><div class="section__head"><h2>${esc(h.name)}</h2>
-      <span class="section__count${countCls}">${up} of ${h.apps.length} healthy</span></div>
-      <div class="grid">${h.apps.map(tileHTML).join('')}</div></section>`
-  }).join('') + (query ? '' : `<p class="about">To add an app, deploy it to a host in ${hostmanLink(catalog, 'HostMan')}.<br>It appears here once it has a port.<br>Or ${addButton('add any web address')}.</p>`)
+// How many of a host's apps answer, beside its name: green when all do, amber
+// when one doesn't, plain while some are still unchecked.
+function countHTML(apps) {
+  const up = apps.filter((a) => a.health === 'up').length
+  const cls = up === apps.length ? ' section__count--ok' : apps.some((a) => a.health === 'down') ? ' section__count--bad' : ''
+  return ` <span class="section__count${cls}">${up} of ${apps.length} healthy</span>`
 }
 
-// HostMan's own tile, if HostMan manages itself: the one app on the port
-// HomeApps reads it from. Its URL is the address a phone can reach, unlike the
-// source URL, which is often 127.0.0.1 because HomeApps runs beside HostMan.
-export function hostmanApp(catalog) {
-  const src = catalog?.source?.url
-  if (!src) return null
-  let port
-  try {
-    port = Number(new URL(src).port || 80)
-  } catch {
-    return null
-  }
-  const apps = allApps(catalog).filter((a) => a.port === port)
-  return apps.find((a) => /hostman/i.test(a.name)) || apps[0] || null
-}
-
-// Where new apps come from, as a link that opens HostMan the way any app
-// opens (in the shell or a new tab), or plain words when there is no tile.
-function hostmanLink(catalog, label) {
-  const hm = hostmanApp(catalog)
-  if (!hm) return esc(label)
-  return `<a href="${esc(hm.url)}" data-app="${esc(hm.id)}" target="_blank" rel="noopener">${esc(label)}</a>`
-}
-
-function pct(v) {
-  return v == null ? '–' : `${Math.round(v)}%`
-}
-
-// The custom apps as rows, each with its own Edit button: the one place they
-// are changed or removed.
-function customCardHTML(apps) {
-  if (apps.length === 0) return ''
-  const rows = apps.map((a) => `<div class="row"><a class="row__link" href="${esc(a.url)}" data-app="${esc(a.id)}" target="_blank" rel="noopener">${iconHTML(a, true)}
-      <span class="row__text"><span class="row__name">${esc(a.name)}</span><span class="row__sub">${esc(a.url)}</span></span></a>
+// The Hosts page: each host as a card with its apps as rows, each with its
+// state, port and an Edit button, and a button that scans the host for more.
+export function hostsHTML(apps, version, canChangeServer = false, selfHost = '') {
+  const cards = groupByHost(apps, selfHost).map((h) => {
+    const rows = h.apps.map((a) => `<div class="row"><a class="row__link" href="${esc(a.url)}" data-app="${esc(a.id)}" target="_blank" rel="noopener">${iconHTML(a, true)}
+      <span class="row__text"><span class="row__name">${esc(a.name)}</span><span class="row__sub${a.health === 'down' ? ' row__sub--down' : ''}">${a.health === 'down' ? 'Not responding · ' : ''}${esc(a.url)}</span></span>
+      <span class="row__port">:${esc(portOf(a.url))}</span><span class="dot dot--${healthOf(a)}"></span></a>
       <button type="button" class="link" data-action="edit-app" data-id="${esc(a.id)}">Edit</button></div>`).join('')
-  return `<section class="card"><div class="card__head"><div><h2>${CUSTOM_TITLE}</h2>
-    <span class="card__meta">added by hand</span></div>${addButton('Add')}</div>${rows}</section>`
+    return `<section class="card"><div class="card__head"><div><h2>${esc(h.name)}</h2>
+      <span class="card__meta">${plural(h.apps.length, 'app')} ·${countHTML(h.apps)}</span></div>${discoverButton('Discover', h.name)}</div>${rows}</section>`
+  }).join('')
+  const about = `<p class="about">HomeApps ${esc(version || '')}<br>${discoverButton('Discover apps on another host')} · ${addButton('add an address')}${canChangeServer ? '<br><a href="#" data-action="change-server">Switch HomeApps server</a>' : ''}</p>`
+  return (cards || `<p class="empty">No hosts yet.<br>A host appears here once one of its apps is added.</p>`) + about
 }
 
-export function hostsHTML(catalog, version, canChangeServer = false) {
-  const hosts = catalog?.hosts || []
-  const custom = customCardHTML(catalog?.custom || [])
-  const cards = hosts.map((h) => {
-    const status = h.online ? 'Online' : 'Offline'
-    const rows = h.apps.map((a) => {
-      const sub = a.health === 'down' ? (a.detail || 'Not responding') : [healthWord[a.health], a.version].filter(Boolean).join(' · ')
-      return `<a class="row" href="${esc(a.url)}" data-app="${esc(a.id)}" target="_blank" rel="noopener">${iconHTML(a, true)}
-        <span class="row__text"><span class="row__name">${esc(a.name)}</span><span class="row__sub${a.health === 'down' ? ' row__sub--down' : ''}">${esc(sub)}</span></span>
-        <span class="row__port">${a.port ? ':' + esc(a.port) : ''}</span><span class="dot dot--${esc(a.health)}"></span></a>`
-    }).join('')
-    return `<section class="card"><div class="card__head"><div><h2>${esc(h.name)}</h2>
-      <span class="card__meta">${esc(h.address)} · CPU ${pct(h.cpu_pct)} · Mem ${pct(h.mem_pct)}</span></div>
-      <span class="chip">${status}</span></div>${rows}</section>`
-  }).join('')
-  const src = catalog?.source?.url
-  const about = `<p class="about">HomeApps ${esc(version || '')}${src ? `<br>apps from ${hostmanLink(catalog, 'HostMan')}` : ''}${canChangeServer ? '<br><a href="#" data-action="change-server">Switch HomeApps server</a>' : ''}</p>`
-  return custom + (cards || '<p class="empty">No hosts.</p>') + about
+// What a scan found, as a list to pick from: every new app ticked, the ones
+// already on the launcher shown but not offered. result is /api/discover's
+// body. A checkbox's value is the app's index in result.apps.
+export function discoverHTML(result) {
+  const apps = result?.apps || []
+  const host = esc(result?.host || 'that host')
+  if (apps.length === 0) {
+    return `<p class="pick__note">${result?.open_ports ? `${plural(result.open_ports, 'open port')} on ${host}, but none of them serves a page.` : `Nothing is listening on ${host}. Is it switched on, and is that its name?`}</p>`
+  }
+  const fresh = apps.filter((a) => !a.added).length
+  const note = fresh === 0 ? `Every app found on ${host} is already here.` : `Found ${plural(fresh, 'new app')} on ${host}. Untick any you don't want.`
+  const rows = apps.map((a, i) => `<label class="pick${a.added ? ' pick--added' : ''}"><input type="checkbox" name="pick" value="${i}"${a.added ? ' disabled' : ' checked'}>${iconHTML(a, true)}
+      <span class="row__text"><span class="row__name">${esc(a.name)}</span><span class="row__sub">${esc(a.url)}</span></span>${a.added ? '<span class="pick__chip">added</span>' : ''}</label>`).join('')
+  return `<p class="pick__note">${note}</p><div class="pick__list">${rows}</div>`
+}
+
+// The drafts to post for the ticked rows of discoverHTML: picked is the
+// checked checkboxes' values. An app already added is never sent again.
+export function discoverPicks(result, picked) {
+  const apps = result?.apps || []
+  return [...new Set(picked || [])].map((i) => apps[Number(i)]).filter((a) => a && !a.added).map((a) => ({ name: a.name, url: a.url }))
 }
 
 // The request that applies an icon change from the edit dialog, or null when

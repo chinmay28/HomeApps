@@ -6,14 +6,16 @@ func env(m map[string]string) func(string) string { return func(k string) string
 
 func TestFlagsOverrideEnvOverrideDefaults(t *testing.T) {
 	c, err := parseFlags(nil, env(nil))
-	if err != nil || c.port != 8686 || c.host != "0.0.0.0" || c.hostmanURL != "http://127.0.0.1:8899" {
+	if err != nil || c.port != 8686 || c.host != "0.0.0.0" {
 		t.Errorf("defaults = %+v, %v", c, err)
 	}
-	e := env(map[string]string{"PORT": "9000", "HOMEAPPS_HOSTMAN": "http://pi5:8899"})
-	if c, _ = parseFlags(nil, e); c.port != 9000 || c.hostmanURL != "http://pi5:8899" {
-		t.Errorf("env not used: %+v", c)
+	// HOMEAPPS_HOSTMAN is what an install from before discovery left in its
+	// settings file: it is ignored, not an error.
+	e := env(map[string]string{"PORT": "9000", "HOST": "127.0.0.1", "HOMEAPPS_HOSTMAN": "http://pi5:8899"})
+	if c, err = parseFlags(nil, e); err != nil || c.port != 9000 || c.host != "127.0.0.1" {
+		t.Errorf("env not used: %+v, %v", c, err)
 	}
-	if c, _ = parseFlags([]string{"--port", "9100", "--hostman", "http://x:1"}, e); c.port != 9100 || c.hostmanURL != "http://x:1" {
+	if c, _ = parseFlags([]string{"--port", "9100", "--host", "::"}, e); c.port != 9100 || c.host != "::" {
 		t.Errorf("flags should win over env: %+v", c)
 	}
 }

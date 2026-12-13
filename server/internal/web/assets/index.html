@@ -17,6 +17,9 @@
     <h1 id="title">Home</h1>
     <p class="bar__summary" id="summary"><span class="dot dot--unknown"></span>Loading…</p>
   </div>
+  <button type="button" class="bar__dev" id="dev-badge" title="Built by CM Hegday · 0x434d" aria-label="Show the developer badge">
+    <img class="bar__dev-logo" src="/dev-badge.png" alt="" aria-hidden="true">
+  </button>
 </header>
 <div class="search" id="search-wrap">
   <label class="search__box">
@@ -57,6 +60,25 @@
       <span class="sheet__spacer"></span>
       <button type="button" class="btn" data-action="cancel">Cancel</button>
       <button type="submit" class="btn btn--primary" id="app-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+<dialog class="sheet" id="discover-dialog" aria-labelledby="discover-dialog-title">
+  <form class="sheet__form" id="discover-form" novalidate>
+    <h2 id="discover-dialog-title">Discover apps</h2>
+    <label class="field">Host
+      <span class="field__row">
+        <input name="host" type="text" inputmode="url" placeholder="pi5.local or 192.168.1.10" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button type="submit" class="btn" id="discover-scan">Scan</button>
+      </span>
+      <span class="field__hint">Every port on the host is tried. Nothing is added until you say so.</span>
+    </label>
+    <div id="discover-results" aria-live="polite"></div>
+    <p class="sheet__error" id="discover-error" role="alert" hidden></p>
+    <div class="sheet__actions">
+      <span class="sheet__spacer"></span>
+      <button type="button" class="btn" data-action="cancel">Close</button>
+      <button type="button" class="btn btn--primary" id="discover-add" hidden>Add</button>
     </div>
   </form>
 </dialog>

@@ -9,16 +9,13 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/chinmay28/homeapps/main/scripts/quickstart.sh | sudo bash -s -- --uninstall
 #
-# The only data HomeApps keeps is the list of custom apps added by hand, in
-# systemd's StateDirectory (/var/lib/homeapps); everything else comes from
-# HostMan. An upgrade is a binary swap that leaves that list alone: the new
-# build is health-checked after it starts and the previous binary comes back
-# if it doesn't answer.
+# The only data HomeApps keeps is the list of apps on the launcher, in
+# systemd's StateDirectory (/var/lib/homeapps). An upgrade is a binary swap
+# that leaves that list alone: the new build is health-checked after it starts
+# and the previous binary comes back if it doesn't answer.
 #
 # Environment overrides (remembered in /etc/homeapps.env across upgrades):
 #   HOMEAPPS_PORT          port to listen on                 (default 8686)
-#   HOMEAPPS_HOSTMAN       HostMan to read apps from         (default http://127.0.0.1:8899)
-#   HOMEAPPS_HOSTMAN_PIN   HostMan's PIN, if it has one      (default none)
 #   HOMEAPPS_REF           git branch, tag or commit         (default main)
 #   HOMEAPPS_REPO          repository to build from
 #
@@ -54,7 +51,7 @@ case "${1:-}" in
     systemctl daemon-reload
     rm -rf "$INSTALL_DIR" "$STATE_DIR"
     userdel "$SERVICE_USER" 2>/dev/null || true
-    log "Removed, along with the custom apps list in $STATE_DIR."
+    log "Removed, along with the apps list in $STATE_DIR."
     exit 0 ;;
   "") ;;
   *) die "Unknown option: $1 (only --uninstall is supported)" ;;
@@ -65,16 +62,14 @@ command -v apt-get >/dev/null || die "This installer expects a Debian or Ubuntu 
 
 # ------------------------------------------------------------------ settings
 # Values given now win; otherwise keep what the last install wrote; otherwise
-# the defaults. The file is root-only because it may hold HostMan's PIN.
+# the defaults.
 # Always succeeds: on a first install there is no file, and a failing command
 # substitution inside an assignment would end the script under set -e.
 saved() {
   if [ -f "$ENV_FILE" ]; then sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1; fi
   return 0
 }
-PORT="${HOMEAPPS_PORT:-$(saved PORT)}";                 PORT="${PORT:-8686}"
-HOSTMAN="${HOMEAPPS_HOSTMAN:-$(saved HOMEAPPS_HOSTMAN)}"; HOSTMAN="${HOSTMAN:-http://127.0.0.1:8899}"
-PIN="${HOMEAPPS_HOSTMAN_PIN:-$(saved HOMEAPPS_HOSTMAN_PIN)}"
+PORT="${HOMEAPPS_PORT:-$(saved PORT)}"; PORT="${PORT:-8686}"
 case "$PORT" in ''|*[!0-9]*) die "HOMEAPPS_PORT must be a number, got '$PORT'." ;; esac
 
 # ------------------------------------------------------------- build tools
@@ -131,21 +126,21 @@ fi
 
 log "Building"
 VERSION="$("$BUILD_DIR/scripts/version.sh")"
-PATCH="$("$BUILD_DIR/scripts/version.sh" --patch)"
+VFLAGS="$("$BUILD_DIR/scripts/version.sh" --ldflags)"
 mkdir -p "$INSTALL_DIR/bin"
 (cd "$BUILD_DIR/server" && CGO_ENABLED=0 GOFLAGS=-mod=readonly go build -trimpath \
-  -ldflags "-s -w -X github.com/chinmay28/homeapps/server/internal/version.Patch=$PATCH" \
+  -ldflags "-s -w $VFLAGS" \
   -o "$BIN.new" ./cmd/homeapps)
 
 # ---------------------------------------------------------------- service
+# The settings file is rewritten whole, which is also what drops the HostMan
+# address and PIN an install from before discovery kept in it.
 id "$SERVICE_USER" >/dev/null 2>&1 ||
   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE_USER"
 
 umask 077
 cat > "$ENV_FILE" <<ENV
 PORT=$PORT
-HOMEAPPS_HOSTMAN=$HOSTMAN
-HOMEAPPS_HOSTMAN_PIN=$PIN
 ENV
 umask 022
 
@@ -202,8 +197,4 @@ rm -f "$BIN.prev"
 host="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo
 log "HomeApps $VERSION is running: http://${host:-localhost}:$PORT"
-log "Reading apps from HostMan at $HOSTMAN"
-if ! curl -fsS --max-time 5 "http://127.0.0.1:$PORT/api/catalog" >/dev/null 2>&1; then
-  warn "HomeApps cannot read HostMan at $HOSTMAN yet. Re-run with HOMEAPPS_HOSTMAN=http://<host>:8899"
-  warn "(and HOMEAPPS_HOSTMAN_PIN=… if HostMan has a PIN)."
-fi
+log "Open it and tap Discover to find the apps this machine, or any other on your network, is serving."

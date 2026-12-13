@@ -79,10 +79,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          patch="$(scripts/version.sh --patch)"
+          vflags="$(scripts/version.sh --ldflags)"
           for arch in arm64 amd64; do
             (cd server && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X github.com/chinmay28/homeapps/server/internal/version.Patch=$patch" \
+              -ldflags "-s -w $vflags" \
               -o "../dist/homeapps-linux-$arch" ./cmd/homeapps)
           done
 

@@ -16,7 +16,7 @@ func get(h http.Handler, method, path string) *httptest.ResponseRecorder {
 
 func TestEmbeddedShellIsComplete(t *testing.T) {
 	// Every file the service worker precaches must be in the binary.
-	for _, name := range []string{"", "app.js", "view.js", "app.css", "sw.js", "icon.svg", "manifest.webmanifest"} {
+	for _, name := range []string{"", "app.js", "view.js", "app.css", "sw.js", "icon.svg", "dev-badge.png", "dev-badge-full.png", "manifest.webmanifest"} {
 		if w := get(Handler(Assets()), http.MethodGet, "/"+name); w.Code != http.StatusOK {
 			t.Errorf("/%s: %d", name, w.Code)
 		}
