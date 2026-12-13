@@ -5,10 +5,10 @@ import { appsHTML, discoverHTML, discoverPicks, esc, filter, groupByHost, hostOf
 
 // /api/custom-apps' list: by name, as the server sends it.
 const apps = [
-  { id: 'ca-1', name: 'CountRoster', url: 'http://nakedpi.local:8787/', icon: '/api/icons/ab', color: '#5eead4', custom_icon: false },
-  { id: 'ca-4', name: 'NAS', url: 'https://nas.local/', icon: '', color: '', custom_icon: false },
-  { id: 'ca-3', name: 'SAND Vault', url: 'http://pi5.local:8123/', icon: '', color: '', custom_icon: false },
-  { id: 'ca-2', name: 'Thought Mesh', url: 'http://nakedpi.local:8881/', icon: '', color: '', custom_icon: false },
+  { id: 'ca-1', name: 'CountRoster', url: 'http://nakedpi.local:8787/', icon: '/api/icons/ab', color: '#5eead4', custom_icon: false, health: 'up' },
+  { id: 'ca-4', name: 'NAS', url: 'https://nas.local/', icon: '', color: '', custom_icon: false, health: 'unknown' },
+  { id: 'ca-3', name: 'SAND Vault', url: 'http://pi5.local:8123/', icon: '', color: '', custom_icon: false, health: 'down' },
+  { id: 'ca-2', name: 'Thought Mesh', url: 'http://nakedpi.local:8881/', icon: '', color: '', custom_icon: false, health: 'up' },
 ]
 
 test('monogram', () => {
@@ -45,11 +45,54 @@ test('apps group by the host in their address, the launcher\'s own host first', 
   assert.equal(groupByHost([{ id: 'x', name: 'x', url: 'javascript:1' }])[0].name, 'other')
 })
 
-test('summary counts apps and hosts', () => {
-  assert.equal(summary(apps), '4 apps on 3 hosts')
-  assert.equal(summary(apps.slice(0, 1)), '1 app on 1 host')
-  assert.equal(summary([]), 'No apps yet')
-  assert.equal(summary(null), 'No apps yet')
+test('summary counts apps and hosts and says what is wrong', () => {
+  assert.deepEqual(summary(apps), { text: '4 apps on 3 hosts · SAND Vault not responding', health: 'down' })
+  const two = apps.map((a) => ({ ...a, health: a.health === 'unknown' ? 'down' : a.health }))
+  assert.deepEqual(summary(two), { text: '4 apps on 3 hosts · 2 not responding', health: 'down' })
+  assert.deepEqual(summary(apps.slice(0, 1)), { text: '1 app on 1 host · all healthy', health: 'up' })
+  assert.deepEqual(summary(apps.slice(0, 2)), { text: '2 apps on 2 hosts', health: 'unknown' }, 'one unchecked app: no claim either way')
+  assert.deepEqual(summary([]), { text: 'No apps yet', health: 'unknown' })
+  assert.deepEqual(summary(null), { text: 'No apps yet', health: 'unknown' })
+})
+
+test('apps group by the host in their address, the launcher\'s own host first', () => {
+  const names = (gs) => gs.map((g) => `${g.name}:${g.apps.map((a) => a.id).join(',')}`)
+  assert.deepEqual(names(groupByHost(apps)), ['nakedpi.local:ca-1,ca-2', 'nas.local:ca-4', 'pi5.local:ca-3'])
+  assert.deepEqual(names(groupByHost(apps, 'pi5.local')), ['pi5.local:ca-3', 'nakedpi.local:ca-1,ca-2', 'nas.local:ca-4'])
+  assert.deepEqual(names(groupByHost(apps, 'elsewhere')), names(groupByHost(apps)))
+  assert.deepEqual(groupByHost([]), [])
+  assert.deepEqual(groupByHost(null), [])
+  assert.equal(groupByHost([{ id: 'x', name: 'x', url: 'javascript:1' }])[0].name, 'other')
+})
+
+test('summary counts apps and hosts and says what is wrong', () => {
+  assert.deepEqual(summary(apps), { text: '4 apps on 3 hosts · SAND Vault not responding', health: 'down' })
+  const two = apps.map((a) => ({ ...a, health: a.health === 'unknown' ? 'down' : a.health }))
+  assert.deepEqual(summary(two), { text: '4 apps on 3 hosts · 2 not responding', health: 'down' })
+  assert.deepEqual(summary(apps.slice(0, 1)), { text: '1 app on 1 host · all healthy', health: 'up' })
+  assert.deepEqual(summary(apps.slice(0, 2)), { text: '2 apps on 2 hosts', health: 'unknown' }, 'one unchecked app: no claim either way')
+  assert.deepEqual(summary([]), { text: 'No apps yet', health: 'unknown' })
+  assert.deepEqual(summary(null), { text: 'No apps yet', health: 'unknown' })
+})
+
+test('health: a dot on every tile, a count per host, the reason in words', () => {
+  const html = appsHTML(apps, '')
+  assert.match(html, /aria-label="CountRoster, healthy">.*?<span class="dot dot--up">/s)
+  assert.match(html, /aria-label="SAND Vault, not responding">/)
+  assert.match(html, />SV<span class="dot dot--down">/)
+  assert.match(html, /aria-label="NAS, not checked yet">/)
+  assert.match(html, /<h2>nakedpi\.local <span class="section__count section__count--ok">2 of 2 healthy</)
+  assert.match(html, /<h2>pi5\.local <span class="section__count section__count--bad">0 of 1 healthy</)
+  assert.match(html, /<h2>nas\.local <span class="section__count">0 of 1 healthy</, 'unchecked is neither good nor bad')
+  const hosts = hostsHTML(apps, 'v1')
+  assert.match(hosts, /class="row__sub row__sub--down">Not responding · http:\/\/pi5\.local:8123\//)
+  assert.match(hosts, /:8123<\/span><span class="dot dot--down">/)
+  assert.match(hosts, /:8787<\/span><span class="dot dot--up">/)
+  // A state the client doesn't know never becomes a class name.
+  assert.match(appsHTML([{ id: 'x', name: 'X', url: 'http://x/', health: '"><b>' }], ''), /dot dot--unknown/)
+  // Things without a health have no dot: a scan's finds, the dialog's preview.
+  assert.doesNotMatch(discoverHTML(scan), /dot--/)
+  assert.doesNotMatch(iconHTML({ name: 'NAS', icon: '' }, true), /dot--/)
 })
 
 test('filter matches every word against app and host name', () => {
@@ -63,12 +106,11 @@ test('filter matches every word against app and host name', () => {
 
 test('apps view: a section per host, real icon when known, monogram otherwise', () => {
   const html = appsHTML(apps, '', false, 'pi5.local')
-  assert.ok(html.indexOf('<h2>pi5.local</h2>') < html.indexOf('<h2>nakedpi.local</h2>'), 'the launcher\'s own host leads')
+  assert.ok(html.indexOf('<h2>pi5.local ') < html.indexOf('<h2>nakedpi.local '), 'the launcher\'s own host leads')
   assert.match(html, /<img src="\/api\/icons\/ab"/)
   assert.match(html, /--tile-bg:#5eead4/)
-  assert.match(html, /aria-hidden="true">TM<\/span>/)
+  assert.match(html, /aria-hidden="true">TM<span class="dot/)
   assert.match(html, /href="http:\/\/pi5\.local:8123\/" data-app="ca-3"/)
-  assert.doesNotMatch(html, /dot--|healthy/, 'nothing checks health any more, so nothing claims it')
   assert.equal(html.match(/data-action="toggle-edit"/g).length, 1, 'one Edit for the whole grid')
   assert.match(appsHTML(apps, 'zzz'), /Nothing matches “zzz”/)
   assert.doesNotMatch(appsHTML(apps, 'mesh'), /pi5\.local|class="about"/, 'no empty sections or footer while searching')
@@ -99,7 +141,7 @@ test('everything is escaped', () => {
 test('hosts view: a card per host with ports, Edit and a scan button', () => {
   const html = hostsHTML(apps, 'v2026.10.3', false, 'pi5.local')
   assert.ok(html.indexOf('<h2>pi5.local</h2>') < html.indexOf('<h2>nakedpi.local</h2>'))
-  assert.match(html, /2 apps/)
+  assert.match(html, /2 apps · <span class="section__count section__count--ok">2 of 2 healthy/)
   assert.match(html, /class="row__port">:8123</)
   assert.match(html, /class="row__port">:443</, 'the port a browser would use when the address names none')
   assert.match(html, /data-action="edit-app" data-id="ca-2"/)

@@ -2,7 +2,7 @@
 
 **Every app on your home network, one tap away.** HomeApps is a launcher for
 the self-hosted apps on your LAN: one home screen with every app on every
-host, each with its own icon. On Android, an app opens
+host, each with its own icon and a live health dot. On Android, an app opens
 **full screen** inside HomeApps, and switching between apps is instant.
 
 It finds the apps itself. Tap **Discover**, and HomeApps tries every port on a
@@ -13,6 +13,7 @@ be added by hand.
 ```
  phone ──▶ HomeApps (Go, :8686) ──▶ every port of a host     which ones serve a page
                     │
+                    ├──────────────▶ each app's address        does it answer? (health)
                     ├──────────────▶ each app's web manifest   icon, theme colour
                     │
                     └── custom-apps.json                       the apps you picked
@@ -97,10 +98,24 @@ the address and **Remove** are in the same dialog.
 
 - **Apps** is the icon grid, one section per host, the host HomeApps runs on
   first. A host is simply the host name in an app's address, so apps group
-  themselves. Search matches app and host names, so `pi5 va` finds SAND Vault
+  themselves. Each tile has a dot: green when the app answers, amber when it
+  doesn't, grey until it has been checked. Search matches app and host names, so `pi5 va` finds SAND Vault
   on pi5, and Enter opens the first match.
-- **Hosts** lists each host with its apps, their addresses and ports, and a
-  **Discover** button that scans that host for more.
+- **Hosts** lists each host with its apps, their addresses, ports and state,
+  and a **Discover** button that scans that host for more.
+
+### Health
+
+HomeApps checks each app itself with one request to the app's address,
+following redirects. The app is **up** when that ends in a 200. It also counts
+as up when the answer is a login wall (401 or 403) or a redirect that leads
+off somewhere to sign in: the app is running, it just wants to know who you
+are. No answer, a 404 or a 5xx is **down**. Certificates are not verified, so
+an app with a self-signed one is not marked down for it.
+
+Checks run only while a launcher is open: each poll (every 15 seconds) hands
+out the last answer and starts the next check, so an app that stops turns
+amber within about half a minute, and nothing is polled overnight.
 - In a **browser** (or the installed PWA), a tile opens the app in a new tab.
 - In the **Android app**, a tile opens the app full screen in its own
   WebView. A small bubble floats over the app: drag it to either side, and
@@ -121,7 +136,7 @@ colour that is stable for its name.
 | GET | `/api/health` | `{"app":"homeapps","status":"ok","version":"v2026.10.12"}` |
 | POST | `/api/discover` | `{"host"}` → what a scan of that host found (see below). Adds nothing. 400 for a host that is not a name or address, cannot be found, or is not on the home network; 409 while another scan runs; 504 after two minutes. |
 | GET | `/api/icons/{key}` | An app's icon, as learned from its manifest. |
-| GET | `/api/custom-apps` | `{"apps": [{"id", "name", "url", "icon", "color", "custom_icon"}]}`, by name. |
+| GET | `/api/custom-apps` | `{"apps": [{"id", "name", "url", "icon", "color", "custom_icon", "health"}]}`, by name. `health` is `up`, `down` or `unknown` (not checked yet). |
 | POST | `/api/custom-apps` | `{"name", "url"}` → 201 and the app. 400 for an address that isn't http(s), 409 for one already listed. |
 | PUT | `/api/custom-apps/{id}` | `{"name", "url"}` → 200 and the app. Its icon is kept. |
 | DELETE | `/api/custom-apps/{id}` | 204. |
@@ -179,6 +194,7 @@ make version     # the version this tree builds as
 | Path | What it is |
 |---|---|
 | `server/internal/discover` | Discovery: which hosts may be scanned and what counts as an app (pure), and the port scanner |
+| `server/internal/health` | Whether each app answers: the rule (pure) and a non-blocking cache of the last check |
 | `server/internal/custom` | The apps on the launcher: address validation (pure) and the file-backed list |
 | `server/internal/manifest` | Pure parsing of a page head and web manifest, icon choice, plus the fetch |
 | `server/internal/branding` | Non-blocking icon/colour cache with refresh and retry |

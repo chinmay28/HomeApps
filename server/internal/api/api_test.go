@@ -40,6 +40,23 @@ func (f *fakeScanner) Scan(ctx context.Context, host string) (discover.Result, e
 	return f.res, f.err
 }
 
+// fakeHealth answers from a table and records what it was told to keep.
+type fakeHealth struct {
+	states map[string]string
+	kept   map[string]bool
+}
+
+func (f *fakeHealth) Lookup(u string) string {
+	if s, ok := f.states[u]; ok {
+		return s
+	}
+	return "unknown"
+}
+func (f *fakeHealth) Forget(keep map[string]bool) { f.kept = keep }
+
+// testHealth is the health every test server reads; a test fills it in.
+var testHealth = &fakeHealth{}
+
 func newTestServer(t *testing.T, scanner *fakeScanner) (*Server, *branding.Cache, http.Handler) {
 	t.Helper()
 	brands := branding.New(func(context.Context, string) (manifest.Brand, error) {
@@ -55,7 +72,8 @@ func newTestServer(t *testing.T, scanner *fakeScanner) (*Server, *branding.Cache
 		}
 		return nil, "", errors.New("connection refused")
 	}
-	s := New(apps, brands, fetchImage, scanner, "v2026.10.1", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	*testHealth = fakeHealth{states: map[string]string{}}
+	s := New(apps, brands, testHealth, fetchImage, scanner, "v2026.10.1", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	s.Routes(mux)
 	return s, brands, mux
@@ -383,6 +401,36 @@ func TestIsSelf(t *testing.T) {
 		if got := isSelf(c.requestHost, c.host, c.port); got != c.want {
 			t.Errorf("isSelf(%q, %q, %d) = %v, want %v", c.requestHost, c.host, c.port, got, c.want)
 		}
+	}
+}
+
+func TestAppsCarryTheirHealth(t *testing.T) {
+	_, _, h := newTestServer(t, &fakeScanner{})
+	for _, body := range []string{
+		`{"name":"Vault","url":"http://pi5.local:8123/"}`,
+		`{"name":"Mesh","url":"http://pi5.local:8881/"}`,
+		`{"name":"New","url":"http://pi5.local:9000/"}`,
+	} {
+		if w := send(h, http.MethodPost, "/api/custom-apps", body); w.Code != http.StatusCreated || decode(t, w)["health"] != "unknown" {
+			t.Fatalf("add: %d %s; a new app is unknown until it has been checked", w.Code, w.Body)
+		}
+	}
+	testHealth.states["http://pi5.local:8123/"] = "up"
+	testHealth.states["http://pi5.local:8881/"] = "down"
+	got := map[string]any{}
+	for _, a := range decode(t, do(h, "/api/custom-apps"))["apps"].([]any) {
+		app := a.(map[string]any)
+		got[app["name"].(string)] = app["health"]
+	}
+	want := map[string]any{"Vault": "up", "Mesh": "down", "New": "unknown"}
+	for name, state := range want {
+		if got[name] != state {
+			t.Errorf("%s: health %v, want %v", name, got[name], state)
+		}
+	}
+	// Listing tells the checker which addresses are still worth remembering.
+	if len(testHealth.kept) != 3 || !testHealth.kept["http://pi5.local:8881/"] {
+		t.Errorf("kept = %v, want the three listed addresses", testHealth.kept)
 	}
 }
 

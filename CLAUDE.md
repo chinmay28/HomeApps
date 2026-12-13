@@ -29,8 +29,14 @@ make android         # debug APK (needs the Android SDK)
   decides what may be scanned, the address is resolved once and that address
   is what gets dialled, redirects are followed only on the same host, and one
   scan runs at a time. Keep all four.
+- **Health is HomeApps' own check, and never on the request path.**
+  `health.Judge` is the rule (200 is up; so are 401, 403 and an unfollowed
+  redirect; everything else is down). `health.Cache.Lookup` answers at once
+  with the last result and refreshes in the background, as `branding` does;
+  checks start only from `GET /api/custom-apps`, so nothing is polled while
+  no launcher is open.
 - **Small, pure, tested components.** `discover.CleanHost`/`Private`/`Classify`,
-  `custom.Clean`/`CleanImage`, `manifest` (parsing), `web/assets/view.js` and
+  `health.Judge`, `custom.Clean`/`CleanImage`, `manifest` (parsing), `web/assets/view.js` and
   everything in `apps/android/core` are pure functions with table-driven
   tests. Keep logic there. The HTTP handlers, `app.js` and the Android `app/`
   module are glue.

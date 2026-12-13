@@ -66,11 +66,13 @@ function render() {
   banner.textContent = state.error ? `${state.error}${state.apps ? ' Showing the last list we had.' : ''}` : ''
 
   if (!state.apps) {
-    $('summary').textContent = 'Loading…'
+    $('summary').innerHTML = '<span class="dot dot--unknown"></span>Loading…'
     view.innerHTML = state.error ? '' : '<p class="empty">Loading…</p>'
     return
   }
-  $('summary').textContent = summary(state.apps)
+  const s = summary(state.apps)
+  $('summary').innerHTML = `<span class="dot dot--${s.health}"></span>`
+  $('summary').append(s.text)
   if (state.apps.length === 0) state.editingApps = false
   view.innerHTML = tab === 'hosts'
     ? hostsHTML(state.apps, state.version, Boolean(window.HomeAppsNative?.changeServer), SELF_HOST)

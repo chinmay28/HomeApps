@@ -1,7 +1,7 @@
 // Package api is HomeApps' HTTP surface: the apps on the launcher, discovery
-// of the apps a host is serving, the app icons it learned, and its own health.
-// Decoding and encoding only — the rules live in custom, discover and
-// branding.
+// of the apps a host is serving, each app's icon and whether it is answering,
+// and its own health. Decoding and encoding only — the rules live in custom,
+// discover, branding and health.
 //
 // The JSON is snake_case with explicit [] and null, the convention of the
 // sibling apps; errors are {"error": "..."}.
@@ -33,6 +33,13 @@ type Scanner interface {
 	Scan(ctx context.Context, host string) (discover.Result, error)
 }
 
+// Health says whether each app is answering: a *health.Cache. Lookup never
+// blocks; Forget drops the addresses that are no longer on the launcher.
+type Health interface {
+	Lookup(appURL string) string
+	Forget(keep map[string]bool)
+}
+
 // ImageFetcher loads the image at an address and names its media type:
 // manifest.FetchImage with a client bound in.
 type ImageFetcher func(ctx context.Context, imageURL string) (data []byte, mediaType string, err error)
@@ -41,6 +48,7 @@ type ImageFetcher func(ctx context.Context, imageURL string) (data []byte, media
 type Server struct {
 	custom     *custom.Store
 	brands     *branding.Cache
+	health     Health
 	fetchImage ImageFetcher
 	scanner    Scanner
 	version    string
@@ -53,9 +61,10 @@ type Server struct {
 }
 
 // New returns a server keeping its apps in apps and finding new ones with
-// scanner. fetchImage loads an icon someone gives an app by address.
-func New(apps *custom.Store, brands *branding.Cache, fetchImage ImageFetcher, scanner Scanner, version string, log *slog.Logger) *Server {
-	return &Server{custom: apps, brands: brands, fetchImage: fetchImage, scanner: scanner, version: version, log: log, scanTimeout: 2 * time.Minute}
+// scanner. health says which apps are answering; fetchImage loads an icon
+// someone gives an app by address.
+func New(apps *custom.Store, brands *branding.Cache, health Health, fetchImage ImageFetcher, scanner Scanner, version string, log *slog.Logger) *Server {
+	return &Server{custom: apps, brands: brands, health: health, fetchImage: fetchImage, scanner: scanner, version: version, log: log, scanTimeout: 2 * time.Minute}
 }
 
 // Routes mounts the API on mux.
@@ -175,8 +184,9 @@ func (s *Server) brand(appURL string) (icon, color string) {
 	return icon, known.Color
 }
 
-// customApp is an app on the wire: the stored app plus its branding.
-// CustomIcon says the icon is one someone gave it rather than its manifest's.
+// customApp is an app on the wire: the stored app plus its branding and
+// whether it is answering ("up", "down", or "unknown" until its first check
+// is in). CustomIcon says the icon is one someone gave it rather than its manifest's.
 type customApp struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
@@ -184,11 +194,12 @@ type customApp struct {
 	Icon       string `json:"icon"`
 	Color      string `json:"color"`
 	CustomIcon bool   `json:"custom_icon"`
+	Health     string `json:"health"`
 }
 
 func (s *Server) wireApp(a custom.App) customApp {
 	icon, color := s.brand(a.URL)
-	out := customApp{ID: a.ID, Name: a.Name, URL: a.URL, Icon: icon, Color: color}
+	out := customApp{ID: a.ID, Name: a.Name, URL: a.URL, Icon: icon, Color: color, Health: s.health.Lookup(a.URL)}
 	if a.Icon != nil {
 		// The digest changes with the picture, so a cached old one is never shown.
 		sum := sha256.Sum256(a.Icon.Data)
@@ -198,13 +209,19 @@ func (s *Server) wireApp(a custom.App) customApp {
 	return out
 }
 
-// handleCustomList is every app on the launcher, by name.
+// handleCustomList is every app on the launcher, by name. It is also what
+// keeps the health checks going: an app is checked again when someone lists
+// it and its last answer has gone stale, so nothing is polled while no
+// launcher is open.
 func (s *Server) handleCustomList(w http.ResponseWriter, r *http.Request) {
 	apps := s.custom.List()
 	out := make([]customApp, 0, len(apps))
+	listed := make(map[string]bool, len(apps))
 	for _, a := range apps {
 		out = append(out, s.wireApp(a))
+		listed[a.URL] = true
 	}
+	s.health.Forget(listed)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"apps": out})
 }

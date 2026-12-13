@@ -29,6 +29,7 @@ import (
 	"github.com/chinmay28/homeapps/server/internal/branding"
 	"github.com/chinmay28/homeapps/server/internal/custom"
 	"github.com/chinmay28/homeapps/server/internal/discover"
+	"github.com/chinmay28/homeapps/server/internal/health"
 	"github.com/chinmay28/homeapps/server/internal/manifest"
 	"github.com/chinmay28/homeapps/server/internal/version"
 	"github.com/chinmay28/homeapps/server/internal/web"
@@ -118,11 +119,17 @@ func serve(args []string) error {
 		return manifest.Fetch(ctx, fetchClient, u)
 	}, 6*time.Hour, 10*time.Minute)
 
+	// A launcher polls every 15 seconds. A poll hands out the last answer and,
+	// with a ttl shorter than that, starts the next check, so an app that
+	// stops shows as down within two polls. Several open launchers still
+	// cost one check per app per ttl.
+	checks := health.New(health.HTTPCheck(5*time.Second), 10*time.Second)
+
 	mux := http.NewServeMux()
 	fetchImage := func(ctx context.Context, u string) ([]byte, string, error) {
 		return manifest.FetchImage(ctx, fetchClient, u)
 	}
-	api.New(apps, brands, fetchImage, discover.New(), version.String(), log).Routes(mux)
+	api.New(apps, brands, checks, fetchImage, discover.New(), version.String(), log).Routes(mux)
 	assets := web.Assets()
 	if cfg.webDist != "" {
 		assets = os.DirFS(cfg.webDist)
