@@ -1,9 +1,9 @@
 // The shell is network-first with a cached fallback, so a deploy shows up on
 // the next load and the launcher still opens when the server is unreachable.
-// /api is never handled: the catalog and icons are live, and the page keeps
-// its own last-good catalog for offline.
-const CACHE = 'homeapps-shell-v1'
-const SHELL = ['/', '/app.css', '/app.js', '/view.js', '/icon.svg', '/manifest.webmanifest']
+// /api is never handled: the apps and icons are live, and the page keeps its
+// own last-good list for offline.
+const CACHE = 'homeapps-shell-v2'
+const SHELL = ['/', '/app.css', '/app.js', '/view.js', '/icon.svg', '/dev-badge.png', '/dev-badge-full.png', '/manifest.webmanifest']
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()))

@@ -1,7 +1,7 @@
-// Package custom keeps the apps someone added to HomeApps by hand: any http
-// or https address, with a name. They sit beside the apps HostMan deploys,
-// for the things HostMan does not run (a router's admin page, a NAS, a site
-// on the internet).
+// Package custom keeps the apps on the launcher: any http or https address,
+// with a name. They get there because someone picked them from what discover
+// found on a host, or typed the address by hand (a router's admin page, a
+// NAS, a site on the internet).
 //
 // It is the one piece of state HomeApps owns. Clean is a pure function of
 // its input; Store is a small file-backed list that writes the whole file
@@ -38,7 +38,7 @@ const (
 	// MaxIcon bounds an icon someone gave an app. The client shrinks a picked
 	// picture to 192px before sending it, which is a few KiB.
 	MaxIcon = 256 << 10
-	// IDPrefix tells a custom app's ID from HostMan's "hm-" ones.
+	// IDPrefix starts every app's ID.
 	IDPrefix = "ca-"
 )
 
@@ -46,10 +46,10 @@ var (
 	ErrInvalid   = errors.New("invalid app")
 	ErrNotFound  = errors.New("no such app")
 	ErrDuplicate = errors.New("an app with that address already exists")
-	ErrFull      = fmt.Errorf("at most %d custom apps", MaxApps)
+	ErrFull      = fmt.Errorf("at most %d apps", MaxApps)
 )
 
-// App is one custom app. ID is stable for the app's lifetime; the Android
+// App is one app on the launcher. ID is stable for the app's lifetime; the Android
 // shell keys its running WebViews by it. Icon is nil unless someone gave the
 // app one; it is then drawn instead of whatever the app's manifest declares.
 type App struct {
@@ -157,7 +157,7 @@ type file struct {
 	Apps    []App `json:"apps"`
 }
 
-// Store is the list of custom apps, saved at one path. It is safe for
+// Store is the list of apps, saved at one path. It is safe for
 // concurrent use.
 type Store struct {
 	path  string

@@ -1,21 +1,15 @@
 // Tests for the web client's pure view logic: `node --test web/`.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { allApps, appsHTML, esc, filter, hostmanApp, hostsHTML, hue, iconHTML, iconRequest, monogram, normalizeAddress, summary } from '../server/internal/web/assets/view.js'
+import { appsHTML, discoverHTML, discoverPicks, esc, filter, groupByHost, hostOf, hostsHTML, hue, iconHTML, iconRequest, monogram, normalizeAddress, portOf, summary } from '../server/internal/web/assets/view.js'
 
-const catalog = {
-  hosts: [
-    { id: 1, name: 'nakedpi', address: 'nakedpi.local', online: true, cpu_pct: 6.4, mem_pct: null, apps: [
-      { id: 'hm-1', name: 'CountRoster', url: 'http://nakedpi.local:8787/', port: 8787, health: 'up', icon: '/api/icons/ab', color: '#5eead4' },
-      { id: 'hm-2', name: 'Thought Mesh', url: 'http://nakedpi.local:8881/', port: 8881, health: 'up', icon: '', color: '' },
-    ] },
-    { id: 2, name: 'pi5', address: 'pi5.local', online: true, cpu_pct: null, mem_pct: null, apps: [
-      { id: 'hm-3', name: 'SAND Vault', url: 'http://pi5.local:8123/', port: 8123, health: 'down', detail: 'connection refused', icon: '', color: '' },
-    ] },
-    { id: 3, name: 'empty', address: 'e.local', online: false, apps: [] },
-  ],
-  source: { kind: 'hostman', url: 'http://nakedpi.local:8899' },
-}
+// /api/custom-apps' list: by name, as the server sends it.
+const apps = [
+  { id: 'ca-1', name: 'CountRoster', url: 'http://nakedpi.local:8787/', icon: '/api/icons/ab', color: '#5eead4', custom_icon: false },
+  { id: 'ca-4', name: 'NAS', url: 'https://nas.local/', icon: '', color: '', custom_icon: false },
+  { id: 'ca-3', name: 'SAND Vault', url: 'http://pi5.local:8123/', icon: '', color: '', custom_icon: false },
+  { id: 'ca-2', name: 'Thought Mesh', url: 'http://nakedpi.local:8881/', icon: '', color: '', custom_icon: false },
+]
 
 test('monogram', () => {
   assert.equal(monogram('Thought Mesh'), 'TM')
@@ -31,120 +25,145 @@ test('hue is stable and in range', () => {
   assert.ok(hue('x') >= 0 && hue('x') < 360)
 })
 
-test('summary names a single down app and counts only hosts with apps', () => {
-  assert.deepEqual(summary(catalog), { text: '3 apps on 2 hosts · SAND Vault not responding', health: 'down' })
-  const healthy = { hosts: [{ name: 'a', apps: [{ name: 'x', health: 'up' }] }] }
-  assert.deepEqual(summary(healthy), { text: '1 app on 1 host · all healthy', health: 'up' })
-  assert.equal(summary({ hosts: [] }).text, 'No apps yet')
+test('hostOf and portOf read an address', () => {
+  assert.equal(hostOf('http://Pi5.local:8123/x'), 'pi5.local')
+  assert.equal(hostOf('http://[fd00::1]:8080/'), 'fd00::1')
+  assert.equal(hostOf('not an address'), '')
+  assert.equal(portOf('http://pi5.local:8123/'), 8123)
+  assert.equal(portOf('http://pi5.local/'), 80)
+  assert.equal(portOf('https://nas.local/'), 443)
+  assert.equal(portOf('nope'), 0)
+})
+
+test('apps group by the host in their address, the launcher\'s own host first', () => {
+  const names = (gs) => gs.map((g) => `${g.name}:${g.apps.map((a) => a.id).join(',')}`)
+  assert.deepEqual(names(groupByHost(apps)), ['nakedpi.local:ca-1,ca-2', 'nas.local:ca-4', 'pi5.local:ca-3'])
+  assert.deepEqual(names(groupByHost(apps, 'pi5.local')), ['pi5.local:ca-3', 'nakedpi.local:ca-1,ca-2', 'nas.local:ca-4'])
+  assert.deepEqual(names(groupByHost(apps, 'elsewhere')), names(groupByHost(apps)))
+  assert.deepEqual(groupByHost([]), [])
+  assert.deepEqual(groupByHost(null), [])
+  assert.equal(groupByHost([{ id: 'x', name: 'x', url: 'javascript:1' }])[0].name, 'other')
+})
+
+test('summary counts apps and hosts', () => {
+  assert.equal(summary(apps), '4 apps on 3 hosts')
+  assert.equal(summary(apps.slice(0, 1)), '1 app on 1 host')
+  assert.equal(summary([]), 'No apps yet')
+  assert.equal(summary(null), 'No apps yet')
 })
 
 test('filter matches every word against app and host name', () => {
-  const names = (c) => c.hosts.flatMap((h) => h.apps.map((a) => a.name))
-  assert.deepEqual(names(filter(catalog, 'pi5 va')), ['SAND Vault'])
-  assert.deepEqual(names(filter(catalog, 'MESH')), ['Thought Mesh'])
-  assert.deepEqual(names(filter(catalog, '')), ['CountRoster', 'Thought Mesh', 'SAND Vault'])
-  assert.equal(filter(catalog, 'nothing').hosts.length, 0)
+  const names = (list) => list.map((a) => a.name)
+  assert.deepEqual(names(filter(apps, 'pi5 va')), ['SAND Vault'])
+  assert.deepEqual(names(filter(apps, 'MESH')), ['Thought Mesh'])
+  assert.deepEqual(names(filter(apps, 'nakedpi')), ['CountRoster', 'Thought Mesh'])
+  assert.equal(filter(apps, '').length, 4)
+  assert.equal(filter(apps, 'nothing').length, 0)
 })
 
-test('apps view: real icon when known, monogram otherwise, health per host', () => {
-  const html = appsHTML(catalog, '')
+test('apps view: a section per host, real icon when known, monogram otherwise', () => {
+  const html = appsHTML(apps, '', false, 'pi5.local')
+  assert.ok(html.indexOf('<h2>pi5.local</h2>') < html.indexOf('<h2>nakedpi.local</h2>'), 'the launcher\'s own host leads')
   assert.match(html, /<img src="\/api\/icons\/ab"/)
   assert.match(html, /--tile-bg:#5eead4/)
-  assert.match(html, />TM<span class="dot dot--up">/)
-  assert.match(html, /0 of 1 healthy/)
-  assert.doesNotMatch(html, /empty/, 'a host with no apps has no section in the grid')
-  assert.match(appsHTML(catalog, 'zzz'), /Nothing matches “zzz”/)
+  assert.match(html, /aria-hidden="true">TM<\/span>/)
+  assert.match(html, /href="http:\/\/pi5\.local:8123\/" data-app="ca-3"/)
+  assert.doesNotMatch(html, /dot--|healthy/, 'nothing checks health any more, so nothing claims it')
+  assert.equal(html.match(/data-action="toggle-edit"/g).length, 1, 'one Edit for the whole grid')
+  assert.match(appsHTML(apps, 'zzz'), /Nothing matches “zzz”/)
+  assert.doesNotMatch(appsHTML(apps, 'mesh'), /pi5\.local|class="about"/, 'no empty sections or footer while searching')
 })
 
-test('everything from the catalog is escaped', () => {
-  const evil = { hosts: [{ name: '<b>h</b>', apps: [{ id: '"x', name: '<img src=x onerror=alert(1)>', url: 'javascript:"', health: 'up', color: 'red;background:url(x)' }] }] }
-  const html = appsHTML(evil, '')
-  assert.doesNotMatch(html, /<img src=x/)
-  assert.doesNotMatch(html, /<b>h<\/b>/)
-  assert.doesNotMatch(html, /red;background/, 'a non-hex colour never reaches a style attribute')
+test('both ways to add an app are always offered', () => {
+  const empty = appsHTML([], '', false, 'pi5.local')
+  assert.match(empty, /data-action="discover" data-host="pi5\.local">Discover the apps on pi5\.local</, 'one tap scans the host the launcher is on')
+  assert.match(empty, /<button type="button" class="link" data-action="add-app">add any web address<\/button>/)
+  assert.match(appsHTML([], ''), /data-action="discover">Discover the apps on a host</)
+  const full = appsHTML(apps, '')
+  assert.match(full, /data-action="add-app">Add</)
+  assert.match(full, /data-action="discover">Discover</, 'no host: the dialog asks which')
+})
+
+test('everything is escaped', () => {
+  const evil = [{ id: '"><x', name: '<img src=x onerror=alert(1)>', url: 'http://a/"onmouseover="x', icon: '', color: 'red;background:url(x)' },
+    { id: 'i', name: 'i', url: 'http://<b>h</b>/', icon: '/x', color: 'red;background:url(x)' }]
+  for (const html of [appsHTML(evil, ''), appsHTML(evil, '', true), hostsHTML(evil, 'v1'), discoverHTML({ host: '<b>h</b>', open_ports: 1, apps: evil })]) {
+    assert.doesNotMatch(html, /<img src=x|<b>h<\/b>|"><x|"onmouseover/)
+    assert.doesNotMatch(html, /red;background/, 'a non-hex colour never reaches a style attribute')
+  }
+  assert.doesNotMatch(appsHTML([], '', false, '"><script>'), /<script>/)
+  assert.doesNotMatch(discoverHTML({ host: '<script>', open_ports: 0, apps: [] }), /<script>/)
   assert.equal(esc(`<&"'>`), '&lt;&amp;&quot;&#39;&gt;')
 })
 
-test('hosts view shows metrics, the down detail and the source', () => {
-  const html = hostsHTML(catalog, 'v2026.10.3')
-  assert.match(html, /CPU 6% · Mem –/)
-  assert.match(html, /connection refused/)
-  assert.match(html, /Offline/)
+test('hosts view: a card per host with ports, Edit and a scan button', () => {
+  const html = hostsHTML(apps, 'v2026.10.3', false, 'pi5.local')
+  assert.ok(html.indexOf('<h2>pi5.local</h2>') < html.indexOf('<h2>nakedpi.local</h2>'))
+  assert.match(html, /2 apps/)
+  assert.match(html, /class="row__port">:8123</)
+  assert.match(html, /class="row__port">:443</, 'the port a browser would use when the address names none')
+  assert.match(html, /data-action="edit-app" data-id="ca-2"/)
+  assert.match(html, /data-action="discover" data-host="nakedpi\.local">Discover</)
   assert.match(html, /HomeApps v2026\.10\.3/)
-  assert.doesNotMatch(html, /href="http:\/\/nakedpi\.local:8899"/, 'no HostMan tile: say HostMan, link nowhere')
+  assert.match(html, /data-action="discover">Discover apps on another host</)
+  assert.match(hostsHTML([], 'v1'), /No hosts yet/)
 })
 
 test('the change-server link only appears inside the shell', () => {
-  assert.doesNotMatch(hostsHTML(catalog, 'v1'), /change-server/)
-  assert.match(hostsHTML(catalog, 'v1', true), /data-action="change-server"/)
+  assert.doesNotMatch(hostsHTML(apps, 'v1'), /change-server/)
+  assert.match(hostsHTML(apps, 'v1', true), /data-action="change-server"/)
 })
 
-test('where to add apps: HostMan, opened through its own tile', () => {
-  const withHostMan = structuredClone(catalog)
-  withHostMan.source.url = 'http://127.0.0.1:8899' // HomeApps beside HostMan: useless from a phone
-  withHostMan.hosts[0].apps.push({ id: 'hm-9', name: 'HostMan', url: 'http://nakedpi.local:8899/', port: 8899, health: 'up' })
-  assert.equal(hostmanApp(withHostMan).id, 'hm-9')
-  const html = appsHTML(withHostMan, '')
-  assert.match(html, /To add an app, deploy it to a host in <a href="http:\/\/nakedpi\.local:8899\/" data-app="hm-9"/)
-  assert.doesNotMatch(html, /127\.0\.0\.1/, 'the loopback source address must never become a link')
-  assert.match(hostsHTML(withHostMan, 'v1'), /apps from <a href="http:\/\/nakedpi\.local:8899\/" data-app="hm-9"/)
-  assert.doesNotMatch(appsHTML(withHostMan, 'count'), /To add an app/, 'no footer while searching')
-  assert.equal(hostmanApp(catalog), null)
-  assert.match(appsHTML({ hosts: [], source: catalog.source }, ''), /Deploy one in HostMan and it shows up here/)
+test('edit mode: a tap edits instead of opening', () => {
+  const normal = appsHTML(apps, '')
+  assert.match(normal, /data-action="toggle-edit" aria-pressed="false">Edit</)
+  assert.match(normal, /data-app="ca-1"/)
+  const editing = appsHTML(apps, '', true)
+  assert.match(editing, /data-action="toggle-edit" aria-pressed="true">Done</)
+  assert.match(editing, /<button type="button" class="tile tile--edit" data-action="edit-app" data-id="ca-1"/)
+  assert.match(editing, /aria-label="Edit SAND Vault"/)
+  assert.doesNotMatch(editing, /data-app="ca-/, 'no tile opens its app while editing')
+  assert.doesNotMatch(editing.slice(0, editing.indexOf('class="about"')), /data-action="add-app"|data-action="discover"/, 'Add and Discover step aside while editing')
 })
 
-const withCustom = {
-  ...catalog,
-  custom: [
-    { id: 'ca-1', name: 'Router', url: 'http://192.168.1.1/', icon: '', color: '' },
-    { id: 'ca-2', name: 'NAS', url: 'https://nas.local:5001/', icon: '/api/icons/cd', color: '#112233' },
+const scan = {
+  host: 'pi5.local',
+  open_ports: 6,
+  apps: [
+    { name: 'SAND Vault', url: 'http://pi5.local:8123/', port: 8123, added: true },
+    { name: 'Thought Mesh', url: 'http://pi5.local:8881/', port: 8881, added: false },
+    { name: 'pi5.local:9000', url: 'https://pi5.local:9000/', port: 9000, added: false },
   ],
 }
 
-test('custom apps are counted, but health stays HostMan\'s', () => {
-  assert.deepEqual(summary(withCustom), { text: '3 apps on 2 hosts + 2 custom · SAND Vault not responding', health: 'down' })
-  assert.deepEqual(summary({ hosts: [], custom: withCustom.custom.slice(0, 1) }), { text: '1 custom app', health: 'unknown' })
-  const healthy = { hosts: [{ name: 'a', apps: [{ name: 'x', health: 'up' }] }], custom: withCustom.custom }
-  assert.equal(summary(healthy).health, 'up', 'a custom app has no health, so it cannot make the summary unknown')
+test('discover: new apps are ticked, ones already added are shown but not offered', () => {
+  const html = discoverHTML(scan)
+  assert.match(html, /Found 2 new apps on pi5\.local/)
+  assert.match(html, /<input type="checkbox" name="pick" value="0" disabled>/)
+  assert.match(html, /<input type="checkbox" name="pick" value="1" checked>/)
+  assert.match(html, /<input type="checkbox" name="pick" value="2" checked>/)
+  assert.equal(html.match(/pick__chip/g).length, 1)
+  assert.match(html, /https:\/\/pi5\.local:9000\//)
 })
 
-test('custom apps open like any other and come first', () => {
-  assert.deepEqual(allApps(withCustom).map((a) => a.id), ['ca-1', 'ca-2', 'hm-1', 'hm-2', 'hm-3'])
-  const html = appsHTML(withCustom, '')
-  assert.ok(html.indexOf('My apps') < html.indexOf('nakedpi'), 'the hand-picked apps lead')
-  assert.match(html, /href="http:\/\/192\.168\.1\.1\/" data-app="ca-1"/)
-  assert.match(html, /aria-label="Router">/, 'no health words for an app without health')
-  assert.doesNotMatch(html.slice(0, html.indexOf('nakedpi')), /dot--/, 'and no dot')
-  assert.match(html, /data-action="add-app"/)
+test('discover: says why there is nothing to pick', () => {
+  assert.match(discoverHTML({ host: 'nas.local', open_ports: 0, apps: [] }), /Nothing is listening on nas\.local/)
+  assert.match(discoverHTML({ host: 'nas.local', open_ports: 3, apps: [] }), /3 open ports on nas\.local, but none of them serves a page/)
+  const all = discoverHTML({ host: 'pi5.local', open_ports: 1, apps: [scan.apps[0]] })
+  assert.match(all, /Every app found on pi5\.local is already here/)
+  assert.doesNotMatch(all, /checked/)
+  assert.match(discoverHTML(null), /that host/)
 })
 
-test('search finds custom apps by name and by address', () => {
-  assert.deepEqual(filter(withCustom, 'router').custom.map((a) => a.id), ['ca-1'])
-  assert.deepEqual(filter(withCustom, 'nas.local').custom.map((a) => a.id), ['ca-2'])
-  assert.equal(filter(withCustom, 'mesh').custom.length, 0)
-  assert.doesNotMatch(appsHTML(withCustom, 'mesh'), /My apps/, 'no empty section')
-  assert.match(appsHTML({ hosts: [], custom: withCustom.custom }, 'router'), /data-app="ca-1"/)
-})
-
-test('with nothing at all, both ways to add an app are offered', () => {
-  const html = appsHTML({ hosts: [], custom: [] }, '')
-  assert.match(html, /Deploy one in HostMan/)
-  assert.match(html, /<button type="button" class="link" data-action="add-app">add any web address<\/button>/)
-})
-
-test('hosts view lists custom apps with an Edit button each', () => {
-  const html = hostsHTML(withCustom, 'v1')
-  assert.match(html, /<h2>My apps<\/h2>/)
-  assert.match(html, /data-action="edit-app" data-id="ca-2"/)
-  assert.match(html, /https:\/\/nas\.local:5001\//)
-  assert.doesNotMatch(hostsHTML(catalog, 'v1'), /My apps/, 'no card without custom apps')
-})
-
-test('custom apps are escaped too', () => {
-  const evil = { hosts: [], custom: [{ id: '"><x', name: '<script>', url: 'http://a/"onmouseover="x', icon: '', color: '' }] }
-  for (const html of [appsHTML(evil, ''), hostsHTML(evil, 'v1')]) {
-    assert.doesNotMatch(html, /<script>|"><x|"onmouseover/)
-  }
+test('discoverPicks: only what was ticked, never one already added', () => {
+  assert.deepEqual(discoverPicks(scan, ['1', '2']), [
+    { name: 'Thought Mesh', url: 'http://pi5.local:8881/' },
+    { name: 'pi5.local:9000', url: 'https://pi5.local:9000/' },
+  ])
+  assert.deepEqual(discoverPicks(scan, ['2']), [{ name: 'pi5.local:9000', url: 'https://pi5.local:9000/' }])
+  assert.deepEqual(discoverPicks(scan, ['0', '1', '1', '7', 'x']), [{ name: 'Thought Mesh', url: 'http://pi5.local:8881/' }], 'added, repeated and unknown rows are dropped')
+  assert.deepEqual(discoverPicks(scan, []), [])
+  assert.deepEqual(discoverPicks(null, ['0']), [])
 })
 
 test('normalizeAddress reads a bare host the way an address bar does', () => {
@@ -157,21 +176,6 @@ test('normalizeAddress reads a bare host the way an address bar does', () => {
   assert.equal(normalizeAddress('javascript:alert(1)'), 'javascript:alert(1)')
   assert.equal(normalizeAddress('localhost:3000/x'), 'http://localhost:3000/x')
   assert.equal(normalizeAddress('   '), '')
-})
-
-test('My apps has an Edit mode where a tap edits instead of opening', () => {
-  const normal = appsHTML(withCustom, '')
-  assert.match(normal, /data-action="toggle-edit" aria-pressed="false">Edit</)
-  assert.match(normal, /data-app="ca-1"/)
-  const editing = appsHTML(withCustom, '', true)
-  assert.match(editing, /data-action="toggle-edit" aria-pressed="true">Done</)
-  assert.match(editing, /<button type="button" class="tile tile--edit" data-action="edit-app" data-id="ca-1"/)
-  assert.match(editing, /aria-label="Edit Router"/)
-  const mine = editing.slice(0, editing.indexOf('nakedpi'))
-  assert.doesNotMatch(mine, /data-app="ca-/, 'no custom tile opens its app while editing')
-  assert.doesNotMatch(mine, /data-action="add-app"/, 'Add steps aside while editing')
-  assert.match(editing, /data-app="hm-1"/, "HostMan's apps still open: they are changed in HostMan")
-  assert.doesNotMatch(appsHTML(catalog, ''), /toggle-edit/, 'nothing to edit without custom apps')
 })
 
 test('iconHTML draws the dialog preview: a picture or the monogram', () => {

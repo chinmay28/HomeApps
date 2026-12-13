@@ -71,24 +71,33 @@ export HOMEAPPS_REF="$(git -C "$ROOT" rev-parse HEAD)"
 health() { curl -fsS --max-time 2 "http://127.0.0.1:$1/api/health" 2>/dev/null || true; }
 
 # 1. Fresh install: no settings file yet.
-HOMEAPPS_PORT=$PORT HOMEAPPS_HOSTMAN=http://127.0.0.1:1 bash "$ROOT/scripts/quickstart.sh" > "$T/run1.log" 2>&1 ||
+HOMEAPPS_PORT=$PORT bash "$ROOT/scripts/quickstart.sh" > "$T/run1.log" 2>&1 ||
   { cat "$T/run1.log"; fail "fresh install exited non-zero"; }
 health $PORT | grep -q '"app":"homeapps"' || { cat "$T/run1.log" "$T/service.log"; fail "not serving after a fresh install"; }
-[ "$(stat -c %a "$HOMEAPPS_ENV_FILE")" = 600 ] || fail "settings file is not root-only (it can hold HostMan's PIN)"
-grep -qx "HOMEAPPS_HOSTMAN=http://127.0.0.1:1" "$HOMEAPPS_ENV_FILE" || fail "HostMan address not saved"
-grep -q "warn\|cannot read HostMan" "$T/run1.log" || fail "an unreachable HostMan should be reported at the end"
+[ "$(stat -c %a "$HOMEAPPS_ENV_FILE")" = 600 ] || fail "settings file is not root-only"
+grep -qx "PORT=$PORT" "$HOMEAPPS_ENV_FILE" || fail "port not saved"
+health $PORT | grep -Eq '"version":"v[0-9]{4}\.([1-9]|1[0-2])\.[1-9][0-9]*"' ||
+  fail "the installed build is not stamped with the commit's version: $(health $PORT)"
 pass "fresh install serves on :$PORT and saves its settings"
 
-# 2. Upgrade with nothing set: the saved port, HostMan address and custom
-#    apps are kept.
+# 2. Upgrade with nothing set: the saved port and the apps are kept, and what
+#    an install from before discovery left in the settings file (a HostMan
+#    address and PIN) is dropped rather than tripping the new build up.
 curl -fsS -X POST -H 'Content-Type: application/json' -d '{"name":"Router","url":"http://192.168.1.1"}' \
-  "http://127.0.0.1:$PORT/api/custom-apps" >/dev/null || fail "could not add a custom app"
-[ -f "$HOMEAPPS_STATE_DIR/custom-apps.json" ] || fail "custom apps not saved in the unit's StateDirectory"
+  "http://127.0.0.1:$PORT/api/custom-apps" >/dev/null || fail "could not add an app"
+[ -f "$HOMEAPPS_STATE_DIR/custom-apps.json" ] || fail "apps not saved in the unit's StateDirectory"
+printf 'HOMEAPPS_HOSTMAN=http://127.0.0.1:8899\nHOMEAPPS_HOSTMAN_PIN=1234\n' >> "$HOMEAPPS_ENV_FILE"
 bash "$ROOT/scripts/quickstart.sh" > "$T/run2.log" 2>&1 || { cat "$T/run2.log"; fail "upgrade exited non-zero"; }
 health $PORT | grep -q '"app":"homeapps"' || fail "not serving on the saved port after an upgrade"
-grep -qx "HOMEAPPS_HOSTMAN=http://127.0.0.1:1" "$HOMEAPPS_ENV_FILE" || fail "upgrade forgot the HostMan address"
-curl -fsS "http://127.0.0.1:$PORT/api/custom-apps" | grep -q '"name":"Router"' || fail "upgrade lost the custom apps"
-pass "upgrade keeps the saved settings and custom apps"
+grep -q HOSTMAN "$HOMEAPPS_ENV_FILE" && fail "upgrade kept the old HostMan settings"
+curl -fsS "http://127.0.0.1:$PORT/api/custom-apps" | grep -q '"name":"Router"' || fail "upgrade lost the apps"
+# Discovery, for real: this machine's own ports. The installed build must
+# find nothing wrong with scanning loopback, and must not offer itself.
+found="$(curl -fsS --max-time 120 -X POST -H 'Content-Type: application/json' -d '{"host":"127.0.0.1"}' \
+  "http://127.0.0.1:$PORT/api/discover")" || fail "discovery failed"
+echo "$found" | grep -q '"host":"127.0.0.1"' || fail "discovery answered something else: $found"
+echo "$found" | grep -q "\"port\":$PORT" && fail "discovery offered HomeApps itself: $found"
+pass "upgrade keeps the saved port and apps, and discovery runs"
 
 # 3. A new build that never answers is rolled back to the previous binary.
 touch "$T/fail-next-start"

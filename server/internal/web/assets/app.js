@@ -1,11 +1,11 @@
-// DOM glue: polling, routing, search, opening apps and the add/edit dialog for
-// custom apps. The rendering rules are in view.js.
+// DOM glue: polling, routing, search, opening apps, the add/edit dialog, the
+// discover dialog and the developer badge. The rendering rules are in view.js.
 //
 // Opening an app: inside the Android shell, window.HomeAppsNative exists and
 // takes over — the app opens full screen in its own WebView that stays warm
 // for instant switching. In a browser the tile is an ordinary link to a new
 // tab, so long-press and middle-click behave as they should.
-import { allApps, appsHTML, hostsHTML, iconHTML, iconRequest, normalizeAddress, summary } from './view.js'
+import { appsHTML, discoverHTML, discoverPicks, hostsHTML, iconHTML, iconRequest, normalizeAddress, summary } from './view.js'
 
 const POLL_MS = 15000
 // After a save, look again soon: the server fetches a new address's own icon
@@ -13,21 +13,23 @@ const POLL_MS = 15000
 const SOON_MS = 3000
 // A picked picture is shrunk to this many pixels square before it is sent.
 const ICON_PX = 192
-const STORE_KEY = 'homeapps.catalog'
-const CUSTOM_KEY = 'homeapps.custom'
+// How long the developer badge stays up; the dev-flash animations in app.css
+// run on the same clock.
+const DEV_FLASH_MS = 3000
+const APPS_KEY = 'homeapps.custom'
+// The host the launcher was opened at: its apps come first, and it is the
+// host discovery offers to scan.
+const SELF_HOST = location.hostname.replace(/^\[|\]$/g, '')
 
 const $ = (id) => document.getElementById(id)
 const view = $('view')
 const search = $('search')
 
-// catalog and custom load separately: custom apps don't come from HostMan, so
-// they show, and open, while HostMan is down.
 const state = {
-  catalog: readStored(STORE_KEY),
-  custom: readStored(CUSTOM_KEY),
+  apps: readStored(APPS_KEY), // null until the first answer, or the last list we had
   version: '',
   error: '',
-  editingApps: false, // My apps on the Apps page is in edit mode
+  editingApps: false, // the Apps page is in edit mode
 }
 
 function readStored(key) {
@@ -46,11 +48,6 @@ function store(key, value) {
   }
 }
 
-// What view.js draws: the catalog with the custom apps beside it.
-function model() {
-  return { hosts: [], ...state.catalog, custom: state.custom || [] }
-}
-
 function route() {
   return location.hash === '#/hosts' ? 'hosts' : 'apps'
 }
@@ -66,19 +63,18 @@ function render() {
 
   const banner = $('banner')
   banner.hidden = !state.error
-  banner.textContent = state.error ? `${state.error}${state.catalog ? ' Showing the last list we had.' : ''}` : ''
+  banner.textContent = state.error ? `${state.error}${state.apps ? ' Showing the last list we had.' : ''}` : ''
 
-  if (!state.catalog && !state.custom) {
-    $('summary').innerHTML = '<span class="dot dot--unknown"></span>Loading…'
+  if (!state.apps) {
+    $('summary').textContent = 'Loading…'
     view.innerHTML = state.error ? '' : '<p class="empty">Loading…</p>'
     return
   }
-  const m = model()
-  const s = summary(m)
-  $('summary').innerHTML = `<span class="dot dot--${s.health}"></span>`
-  $('summary').append(s.text)
-  if (m.custom.length === 0) state.editingApps = false
-  view.innerHTML = tab === 'hosts' ? hostsHTML(m, state.version, Boolean(window.HomeAppsNative?.changeServer)) : appsHTML(m, search.value, state.editingApps)
+  $('summary').textContent = summary(state.apps)
+  if (state.apps.length === 0) state.editingApps = false
+  view.innerHTML = tab === 'hosts'
+    ? hostsHTML(state.apps, state.version, Boolean(window.HomeAppsNative?.changeServer), SELF_HOST)
+    : appsHTML(state.apps, search.value, state.editingApps, SELF_HOST)
 }
 
 // api returns the body of a 2xx answer and throws the server's own words
@@ -95,17 +91,13 @@ function describe(err) {
 }
 
 async function refresh() {
-  const [catalog, custom] = await Promise.allSettled([api('/api/catalog'), api('/api/custom-apps')])
-  if (catalog.status === 'fulfilled') {
-    state.catalog = catalog.value
-    store(STORE_KEY, catalog.value)
+  try {
+    state.apps = (await api('/api/custom-apps')).apps
+    store(APPS_KEY, state.apps)
+    state.error = ''
+  } catch (err) {
+    state.error = describe(err)
   }
-  if (custom.status === 'fulfilled') {
-    state.custom = custom.value.apps
-    store(CUSTOM_KEY, custom.value.apps)
-  }
-  const failed = [catalog, custom].find((r) => r.status === 'rejected')
-  state.error = failed ? describe(failed.reason) : ''
   render()
 }
 
@@ -118,7 +110,7 @@ async function loadVersion() {
 }
 
 function openApp(id) {
-  const app = allApps(model()).find((a) => a.id === id)
+  const app = (state.apps || []).find((a) => a.id === id)
   const native = window.HomeAppsNative
   if (!app || !native || typeof native.open !== 'function') return false
   // Positional strings: the shell's @JavascriptInterface takes them as-is,
@@ -134,7 +126,7 @@ const form = $('app-form')
 const removeBtn = form.querySelector('[data-action="remove"]')
 const iconFile = form.querySelector('[data-action="icon-file"]')
 const iconAuto = form.querySelector('[data-action="icon-auto"]')
-let editing = null // the custom app being edited, or null when adding
+let editing = null // the app being edited, or null when adding
 let iconChange = null // what iconRequest() takes; null leaves the icon alone
 
 function openDialog(app) {
@@ -299,6 +291,139 @@ removeBtn.addEventListener('click', () => {
 
 form.querySelector('[data-action="cancel"]').addEventListener('click', () => dialog.close())
 
+// The discover dialog: scan a host, show what answered, add what is ticked.
+// A scan tries every port, so it can take a minute on a host that drops
+// packets; closing the dialog stops it.
+const discoverDialog = $('discover-dialog')
+const discoverForm = $('discover-form')
+const discoverResults = $('discover-results')
+const discoverAdd = $('discover-add')
+const discoverScan = $('discover-scan')
+let found = null // the last scan's answer, which the checkboxes index into
+let scan = null // the AbortController of the scan in flight
+
+function discoverError(msg) {
+  $('discover-error').hidden = !msg
+  $('discover-error').textContent = msg
+}
+
+function drawDiscover() {
+  discoverResults.innerHTML = found ? discoverHTML(found) : ''
+  const n = discoverPicks(found, checkedPicks()).length
+  discoverAdd.hidden = !found || !found.apps.some((a) => !a.added)
+  discoverAdd.disabled = n === 0
+  discoverAdd.textContent = n === 0 ? 'Add' : `Add ${n}`
+}
+
+function checkedPicks() {
+  return [...discoverResults.querySelectorAll('input[name="pick"]:checked')].map((el) => el.value)
+}
+
+function openDiscover(host) {
+  found = null
+  discoverForm.elements.host.value = host || SELF_HOST
+  discoverError('')
+  drawDiscover()
+  discoverDialog.showModal()
+  if (host) startScan()
+  else discoverForm.elements.host.select()
+}
+
+async function startScan() {
+  const host = discoverForm.elements.host.value.trim()
+  if (!host) {
+    discoverError('Type the name or address of a host on your network.')
+    return
+  }
+  scan?.abort()
+  const mine = (scan = new AbortController())
+  found = null
+  discoverError('')
+  drawDiscover()
+  discoverResults.innerHTML = '<p class="pick__note pick__note--busy">Scanning every port. This can take a minute…</p>'
+  discoverScan.disabled = true
+  try {
+    found = await api('/api/discover', { ...json('POST', { host }), signal: mine.signal })
+    drawDiscover()
+  } catch (err) {
+    if (mine.signal.aborted) return // closed, or a newer scan took over
+    discoverResults.innerHTML = ''
+    discoverError(describe(err))
+  } finally {
+    if (scan === mine) {
+      scan = null
+      discoverScan.disabled = false
+    }
+  }
+}
+
+discoverForm.addEventListener('submit', (e) => {
+  e.preventDefault()
+  startScan()
+})
+
+discoverResults.addEventListener('change', () => {
+  const n = discoverPicks(found, checkedPicks()).length
+  discoverAdd.disabled = n === 0
+  discoverAdd.textContent = n === 0 ? 'Add' : `Add ${n}`
+})
+
+// Adds the ticked apps one at a time. One already there (someone else added
+// it meanwhile) is not a failure; anything else is reported and the rest
+// still go in.
+discoverAdd.addEventListener('click', async () => {
+  const picks = discoverPicks(found, checkedPicks())
+  if (picks.length === 0) return
+  for (const b of discoverForm.querySelectorAll('button')) b.disabled = true
+  const failed = []
+  for (const draft of picks) {
+    try {
+      const res = await fetch('/api/custom-apps', json('POST', draft))
+      if (!res.ok && res.status !== 409) failed.push(`${draft.name}: ${(await res.json().catch(() => ({}))).error || res.status}`)
+    } catch (err) {
+      failed.push(`${draft.name}: ${describe(err)}`)
+    }
+  }
+  for (const b of discoverForm.querySelectorAll('button')) b.disabled = false
+  await refresh()
+  setTimeout(refresh, SOON_MS)
+  if (failed.length === 0) {
+    discoverDialog.close()
+    return
+  }
+  // Leave the dialog open on what went wrong, with the added ones marked.
+  const added = new Set((state.apps || []).map((a) => a.url))
+  for (const a of found.apps) a.added = a.added || added.has(a.url)
+  drawDiscover()
+  discoverError(`Could not add ${failed.join('; ')}`)
+})
+
+discoverDialog.addEventListener('close', () => scan?.abort())
+discoverForm.querySelector('[data-action="cancel"]').addEventListener('click', () => discoverDialog.close())
+
+// The developer badge: the mark in the header, thrown up full screen for
+// three seconds when tapped. A tap or Escape dismisses it early.
+function flashDevBadge() {
+  if (document.querySelector('.dev-flash')) return
+  const veil = document.createElement('div')
+  veil.className = 'dev-flash'
+  veil.setAttribute('role', 'presentation')
+  veil.innerHTML = '<div class="dev-flash__lockup"><img class="dev-flash__logo" src="/dev-badge-full.png" alt="Built by CM Hegday — 0x434d"><span class="dev-flash__handle">github.com/chinmay28</span></div>'
+  const onKey = (e) => {
+    if (e.key === 'Escape') dismiss()
+  }
+  const timer = setTimeout(dismiss, DEV_FLASH_MS)
+  function dismiss() {
+    clearTimeout(timer)
+    window.removeEventListener('keydown', onKey)
+    veil.remove()
+  }
+  veil.addEventListener('click', dismiss)
+  window.addEventListener('keydown', onKey)
+  document.body.append(veil)
+}
+$('dev-badge').addEventListener('click', flashDevBadge)
+
 view.addEventListener('click', (e) => {
   if (e.target.closest('[data-action="change-server"]')) {
     e.preventDefault()
@@ -314,9 +439,14 @@ view.addEventListener('click', (e) => {
     openDialog(null)
     return
   }
+  const discover = e.target.closest('[data-action="discover"]')
+  if (discover) {
+    openDiscover(discover.dataset.host || '')
+    return
+  }
   const edit = e.target.closest('[data-action="edit-app"]')
   if (edit) {
-    const app = (state.custom || []).find((a) => a.id === edit.dataset.id)
+    const app = (state.apps || []).find((a) => a.id === edit.dataset.id)
     if (app) openDialog(app)
     return
   }

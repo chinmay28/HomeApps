@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,32 +16,31 @@ import (
 
 	"github.com/chinmay28/homeapps/server/internal/branding"
 	"github.com/chinmay28/homeapps/server/internal/custom"
-	"github.com/chinmay28/homeapps/server/internal/hostman"
+	"github.com/chinmay28/homeapps/server/internal/discover"
 	"github.com/chinmay28/homeapps/server/internal/manifest"
 )
 
-type fakeSource struct {
-	ov    *hostman.Overview
+// fakeScanner answers a scan with what it was given and records the host.
+type fakeScanner struct {
+	res   discover.Result
 	err   error
-	calls int
+	hosts []string
+	block chan struct{} // when set, Scan waits here (or for its context)
 }
 
-func (f *fakeSource) Overview(context.Context) (*hostman.Overview, error) {
-	f.calls++
-	return f.ov, f.err
-}
-func (f *fakeSource) BaseURL() string { return "http://hostman.local:8899" }
-
-func sampleOverview() *hostman.Overview {
-	return &hostman.Overview{
-		Hosts: []hostman.Host{{ID: 1, Name: "pi5", Status: "online"}},
-		Installations: []hostman.Installation{
-			{ID: 7, HostID: 1, AppName: "SAND Vault", URL: "http://pi5:8123/", Ports: []int{8123}, HealthStatus: "passing"},
-		},
+func (f *fakeScanner) Scan(ctx context.Context, host string) (discover.Result, error) {
+	f.hosts = append(f.hosts, host)
+	if f.block != nil {
+		select {
+		case <-f.block:
+		case <-ctx.Done():
+			return discover.Result{}, ctx.Err()
+		}
 	}
+	return f.res, f.err
 }
 
-func newTestServer(t *testing.T, src *fakeSource) (*Server, *branding.Cache, http.Handler) {
+func newTestServer(t *testing.T, scanner *fakeScanner) (*Server, *branding.Cache, http.Handler) {
 	t.Helper()
 	brands := branding.New(func(context.Context, string) (manifest.Brand, error) {
 		return manifest.Brand{ThemeColor: "#e7d3a8", Icon: []byte("<svg></svg>"), IconType: "image/svg+xml"}, nil
@@ -55,7 +55,7 @@ func newTestServer(t *testing.T, src *fakeSource) (*Server, *branding.Cache, htt
 		}
 		return nil, "", errors.New("connection refused")
 	}
-	s := New(src, apps, brands, fetchImage, "v2026.10.1", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := New(apps, brands, fetchImage, scanner, "v2026.10.1", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	s.Routes(mux)
 	return s, brands, mux
@@ -88,8 +88,7 @@ func decode(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 }
 
 func TestCustomAppsLifecycle(t *testing.T) {
-	// HostMan is down: custom apps must not depend on it.
-	_, brands, h := newTestServer(t, &fakeSource{err: errors.New("down")})
+	_, brands, h := newTestServer(t, &fakeScanner{})
 	if w := do(h, "/api/custom-apps"); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"apps":[]}` {
 		t.Fatalf("empty list must be an explicit []: %d %s", w.Code, w.Body)
 	}
@@ -133,7 +132,7 @@ func TestCustomAppsLifecycle(t *testing.T) {
 var pngBytes = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 24)...)
 
 func TestCustomAppIcons(t *testing.T) {
-	_, brands, h := newTestServer(t, &fakeSource{err: errors.New("down")})
+	_, brands, h := newTestServer(t, &fakeScanner{})
 	id := decode(t, send(h, http.MethodPost, "/api/custom-apps", `{"name":"Router","url":"http://192.168.1.1"}`))["id"].(string)
 	brands.Wait()
 	iconPath := "/api/custom-apps/" + id + "/icon"
@@ -180,7 +179,7 @@ func TestCustomAppIcons(t *testing.T) {
 }
 
 func TestCustomAppIconErrors(t *testing.T) {
-	_, _, h := newTestServer(t, &fakeSource{ov: sampleOverview()})
+	_, _, h := newTestServer(t, &fakeScanner{})
 	id := decode(t, send(h, http.MethodPost, "/api/custom-apps", `{"name":"A","url":"http://a/"}`))["id"].(string)
 	iconPath := "/api/custom-apps/" + id + "/icon"
 	notImage, _ := json.Marshal(map[string]any{"data": []byte("<html>")})
@@ -216,7 +215,7 @@ func TestCustomAppIconErrors(t *testing.T) {
 }
 
 func TestCustomAppsErrors(t *testing.T) {
-	_, _, h := newTestServer(t, &fakeSource{ov: sampleOverview()})
+	_, _, h := newTestServer(t, &fakeScanner{})
 	send(h, http.MethodPost, "/api/custom-apps", `{"name":"A","url":"http://a/"}`)
 
 	formPost := httptest.NewRequest(http.MethodPost, "/api/custom-apps", strings.NewReader("name=x&url=http://evil/"))
@@ -244,74 +243,155 @@ func TestCustomAppsErrors(t *testing.T) {
 	}
 }
 
-func TestCatalogPinsTheWireShape(t *testing.T) {
-	_, brands, h := newTestServer(t, &fakeSource{ov: sampleOverview()})
-	do(h, "/api/catalog") // first call schedules the branding fetch
-	brands.Wait()
-	w := do(h, "/api/catalog")
-	if w.Code != http.StatusOK {
-		t.Fatalf("status %d: %s", w.Code, w.Body)
+func TestDiscoverPinsTheWireShape(t *testing.T) {
+	scanner := &fakeScanner{res: discover.Result{Host: "pi5.local", Open: 5, Apps: []discover.App{
+		{Name: "SAND Vault", URL: "http://pi5.local:8123/", Port: 8123},
+		{Name: "HomeApps", URL: "http://pi5.local:8686/", Port: 8686},
+		{Name: "Thought Mesh", URL: "http://pi5.local:8881/", Port: 8881},
+	}}}
+	_, _, h := newTestServer(t, scanner)
+	if w := send(h, http.MethodPost, "/api/custom-apps", `{"name":"Mesh","url":"http://pi5.local:8881"}`); w.Code != http.StatusCreated {
+		t.Fatalf("add: %d %s", w.Code, w.Body)
 	}
-	var body map[string]any
+
+	r := httptest.NewRequest(http.MethodPost, "/api/discover", strings.NewReader(`{"host":" Pi5.local "}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Host = "pi5.local:8686" // how the phone reached the launcher
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("discover: %d %s", w.Code, w.Body)
+	}
+	if len(scanner.hosts) != 1 || scanner.hosts[0] != " Pi5.local " {
+		t.Errorf("the scanner cleans the host itself; it was given %q", scanner.hosts)
+	}
+	var body struct {
+		Host      string           `json:"host"`
+		OpenPorts int              `json:"open_ports"`
+		Apps      []map[string]any `json:"apps"`
+	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"hosts", "source", "fetched_at"} {
-		if _, ok := body[k]; !ok {
-			t.Errorf("missing top-level %q in %s", k, w.Body)
+	if body.Host != "pi5.local" || body.OpenPorts != 5 || len(body.Apps) != 2 {
+		t.Fatalf("body = %s; the launcher itself must not be offered", w.Body)
+	}
+	want := []map[string]any{
+		{"name": "SAND Vault", "url": "http://pi5.local:8123/", "port": float64(8123), "added": false},
+		{"name": "Thought Mesh", "url": "http://pi5.local:8881/", "port": float64(8881), "added": true},
+	}
+	for i, wantApp := range want {
+		for k, v := range wantApp {
+			if body.Apps[i][k] != v {
+				t.Errorf("apps[%d][%q] = %v, want %v", i, k, body.Apps[i][k], v)
+			}
 		}
 	}
-	app := body["hosts"].([]any)[0].(map[string]any)["apps"].([]any)[0].(map[string]any)
-	want := map[string]any{"id": "hm-7", "name": "SAND Vault", "url": "http://pi5:8123/", "port": float64(8123),
-		"health": "up", "color": "#e7d3a8", "icon": "/api/icons/" + branding.Key("http://pi5:8123/")}
-	for k, v := range want {
-		if app[k] != v {
-			t.Errorf("app[%q] = %v, want %v", k, app[k], v)
-		}
+	// Discovery only reports: nothing was added by it.
+	if apps := decode(t, do(h, "/api/custom-apps"))["apps"].([]any); len(apps) != 1 {
+		t.Errorf("a scan added apps by itself: %v", apps)
 	}
-	host := body["hosts"].([]any)[0].(map[string]any)
-	if v, ok := host["cpu_pct"]; !ok || v != nil {
-		t.Errorf("cpu_pct should be an explicit null without a sample, got %v (present %v)", v, ok)
+
+	_, _, h = newTestServer(t, &fakeScanner{res: discover.Result{Host: "nas.local"}})
+	if w := send(h, http.MethodPost, "/api/discover", `{"host":"nas.local"}`); !strings.Contains(w.Body.String(), `"apps":[]`) {
+		t.Errorf("nothing found must be an explicit []: %s", w.Body)
 	}
 }
 
-func TestCatalogCachesHostManBriefly(t *testing.T) {
-	src := &fakeSource{ov: sampleOverview()}
-	s, _, h := newTestServer(t, src)
-	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
-	s.now = func() time.Time { return now }
-	do(h, "/api/catalog")
-	do(h, "/api/catalog")
-	if src.calls != 1 {
-		t.Errorf("HostMan called %d times within the cache window", src.calls)
-	}
-	now = now.Add(6 * time.Second)
-	do(h, "/api/catalog")
-	if src.calls != 2 {
-		t.Errorf("HostMan called %d times; a stale copy should be refreshed", src.calls)
-	}
-}
-
-func TestCatalogErrors(t *testing.T) {
+func TestDiscoverErrors(t *testing.T) {
 	cases := []struct {
 		err  error
-		want string
+		code int
+		says string
 	}{
-		{errors.New("dial tcp: refused"), "not reachable at http://hostman.local:8899"},
-		{hostman.ErrUnauthorized, "PIN"},
+		{fmt.Errorf("%w: a host name or address is required", discover.ErrInvalid), http.StatusBadRequest, "is required"},
+		{fmt.Errorf("%w: example.com is 93.184.216.34", discover.ErrNotLocal), http.StatusBadRequest, "home network"},
+		{fmt.Errorf("%w: nowhere.lan", discover.ErrUnresolved), http.StatusBadRequest, "cannot find"},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout, "too long"},
+		{context.Canceled, http.StatusServiceUnavailable, "stopped"},
 	}
 	for _, c := range cases {
-		_, _, h := newTestServer(t, &fakeSource{err: c.err})
-		w := do(h, "/api/catalog")
-		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), c.want) {
-			t.Errorf("%v -> %d %s; want 502 mentioning %q", c.err, w.Code, w.Body, c.want)
+		_, _, h := newTestServer(t, &fakeScanner{err: c.err})
+		w := send(h, http.MethodPost, "/api/discover", `{"host":"x"}`)
+		if w.Code != c.code || !strings.Contains(decode(t, w)["error"].(string), c.says) {
+			t.Errorf("%v -> %d %s; want %d mentioning %q", c.err, w.Code, w.Body, c.code, c.says)
+		}
+	}
+
+	scanner := &fakeScanner{}
+	_, _, h := newTestServer(t, scanner)
+	// A form post is what another site's page could send through a visitor.
+	r := httptest.NewRequest(http.MethodPost, "/api/discover", strings.NewReader("host=192.168.1.1"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnsupportedMediaType || len(scanner.hosts) != 0 {
+		t.Errorf("a form post started a scan: %d, scanned %v", w.Code, scanner.hosts)
+	}
+	if w := send(h, http.MethodPost, "/api/discover", `{`); w.Code != http.StatusBadRequest {
+		t.Errorf("bad JSON: %d", w.Code)
+	}
+	if w := do(h, "/api/discover"); w.Code != http.StatusNotFound {
+		t.Errorf("GET /api/discover: %d; a scan is never started by a link", w.Code)
+	}
+}
+
+func TestDiscoverRunsOneScanAtATimeAndGivesUp(t *testing.T) {
+	scanner := &fakeScanner{block: make(chan struct{})}
+	s, _, h := newTestServer(t, scanner)
+	first := make(chan *httptest.ResponseRecorder)
+	go func() { first <- send(h, http.MethodPost, "/api/discover", `{"host":"a"}`) }()
+	for !func() bool { // wait until the first scan holds the lock
+		if s.scanning.TryLock() {
+			s.scanning.Unlock()
+			return false
+		}
+		return true
+	}() {
+		time.Sleep(time.Millisecond)
+	}
+	if w := send(h, http.MethodPost, "/api/discover", `{"host":"b"}`); w.Code != http.StatusConflict {
+		t.Errorf("a second scan while one runs: %d %s", w.Code, w.Body)
+	}
+	close(scanner.block)
+	if w := <-first; w.Code != http.StatusOK {
+		t.Errorf("the first scan: %d %s", w.Code, w.Body)
+	}
+
+	scanner.block = make(chan struct{}) // never closed: only the timeout ends it
+	s.scanTimeout = 10 * time.Millisecond
+	if w := send(h, http.MethodPost, "/api/discover", `{"host":"c"}`); w.Code != http.StatusGatewayTimeout {
+		t.Errorf("a scan past its time limit: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestIsSelf(t *testing.T) {
+	cases := []struct {
+		requestHost, host string
+		port              int
+		want              bool
+	}{
+		{"pi5.local:8686", "pi5.local", 8686, true},
+		{"PI5.local:8686", "pi5.local", 8686, true},
+		{"pi5.local:8686", "pi5.local", 8123, false},
+		{"pi5.local:8686", "nas.local", 8686, false},
+		{"pi5.local", "pi5.local", 80, true},
+		{"[fd00::1]:8686", "fd00::1", 8686, true},
+		{"192.168.1.5:8686", "192.168.1.5", 8686, true},
+	}
+	for _, c := range cases {
+		if got := isSelf(c.requestHost, c.host, c.port); got != c.want {
+			t.Errorf("isSelf(%q, %q, %d) = %v, want %v", c.requestHost, c.host, c.port, got, c.want)
 		}
 	}
 }
 
 func TestIconHeaders(t *testing.T) {
-	_, brands, h := newTestServer(t, &fakeSource{ov: sampleOverview()})
-	do(h, "/api/catalog")
+	_, brands, h := newTestServer(t, &fakeScanner{})
+	if w := send(h, http.MethodPost, "/api/custom-apps", `{"name":"SAND Vault","url":"http://pi5:8123/"}`); w.Code != http.StatusCreated {
+		t.Fatalf("add: %d %s", w.Code, w.Body)
+	}
+	do(h, "/api/custom-apps") // schedules the branding fetch
 	brands.Wait()
 	w := do(h, "/api/icons/"+branding.Key("http://pi5:8123/"))
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/svg+xml" {
@@ -326,10 +406,10 @@ func TestIconHeaders(t *testing.T) {
 }
 
 func TestHealthAndUnknownRoutes(t *testing.T) {
-	_, _, h := newTestServer(t, &fakeSource{err: errors.New("down")})
+	_, _, h := newTestServer(t, &fakeScanner{})
 	w := do(h, "/api/health")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"version":"v2026.10.1"`) {
-		t.Errorf("health must answer even while HostMan is down: %d %s", w.Code, w.Body)
+		t.Errorf("health: %d %s", w.Code, w.Body)
 	}
 	if !strings.Contains(w.Body.String(), `"app":"homeapps"`) {
 		t.Errorf("health must name the app so the shell can tell it from a sibling app: %s", w.Body)

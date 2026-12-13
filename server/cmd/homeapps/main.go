@@ -1,13 +1,12 @@
 // Command homeapps serves the HomeApps launcher: the web client and an API
-// that lists every app HostMan has deployed, with each app's own icon, plus
-// the custom apps added by hand.
+// that keeps the apps on it, each with its own icon, and discovers the apps a
+// host on the home network is serving.
 //
-//	homeapps [serve] [--host H] [--port N] [--hostman URL] [--data DIR] [--web-dist DIR]
+//	homeapps [serve] [--host H] [--port N] [--data DIR] [--web-dist DIR]
 //	homeapps version
 //
-// Each flag overrides its environment fallback (HOST, PORT, HOMEAPPS_HOSTMAN,
-// HOMEAPPS_DATA, then systemd's STATE_DIRECTORY, WEB_DIST). The HostMan PIN is read only from HOMEAPPS_HOSTMAN_PIN, so it
-// never shows up in a process listing.
+// Each flag overrides its environment fallback (HOST, PORT, HOMEAPPS_DATA,
+// then systemd's STATE_DIRECTORY, WEB_DIST).
 package main
 
 import (
@@ -29,7 +28,7 @@ import (
 	"github.com/chinmay28/homeapps/server/internal/api"
 	"github.com/chinmay28/homeapps/server/internal/branding"
 	"github.com/chinmay28/homeapps/server/internal/custom"
-	"github.com/chinmay28/homeapps/server/internal/hostman"
+	"github.com/chinmay28/homeapps/server/internal/discover"
 	"github.com/chinmay28/homeapps/server/internal/manifest"
 	"github.com/chinmay28/homeapps/server/internal/version"
 	"github.com/chinmay28/homeapps/server/internal/web"
@@ -53,8 +52,8 @@ func main() {
 }
 
 type config struct {
-	host, hostmanURL, dataDir, webDist string
-	port                               int
+	host, dataDir, webDist string
+	port                   int
 }
 
 func parseFlags(args []string, getenv func(string) string) (config, error) {
@@ -66,8 +65,7 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 		return c, fmt.Errorf("PORT: %w", err)
 	}
 	fs.IntVar(&c.port, "port", port, "port to listen on")
-	fs.StringVar(&c.hostmanURL, "hostman", envOr(getenv, "HOMEAPPS_HOSTMAN", "http://127.0.0.1:8899"), "HostMan to read hosts and apps from")
-	fs.StringVar(&c.dataDir, "data", defaultDataDir(getenv), "directory for the custom apps list")
+	fs.StringVar(&c.dataDir, "data", defaultDataDir(getenv), "directory for the apps list")
 	fs.StringVar(&c.webDist, "web-dist", getenv("WEB_DIST"), "serve the web client from this directory instead of the embedded copy")
 	if err := fs.Parse(args); err != nil {
 		return c, err
@@ -109,13 +107,11 @@ func serve(args []string) error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
-	hm, err := hostman.New(cfg.hostmanURL, os.Getenv("HOMEAPPS_HOSTMAN_PIN"))
-	if err != nil {
-		return err
-	}
+	// The file keeps the name it had when HostMan listed most apps and these
+	// were the "custom" ones: an upgrade must find the list it left.
 	apps, err := custom.Open(filepath.Join(cfg.dataDir, "custom-apps.json"))
 	if err != nil {
-		return fmt.Errorf("custom apps: %w", err)
+		return fmt.Errorf("apps list: %w", err)
 	}
 	fetchClient := &http.Client{Timeout: 10 * time.Second}
 	brands := branding.New(func(ctx context.Context, u string) (manifest.Brand, error) {
@@ -126,7 +122,7 @@ func serve(args []string) error {
 	fetchImage := func(ctx context.Context, u string) ([]byte, string, error) {
 		return manifest.FetchImage(ctx, fetchClient, u)
 	}
-	api.New(hm, apps, brands, fetchImage, version.String(), log).Routes(mux)
+	api.New(apps, brands, fetchImage, discover.New(), version.String(), log).Routes(mux)
 	assets := web.Assets()
 	if cfg.webDist != "" {
 		assets = os.DirFS(cfg.webDist)
@@ -142,7 +138,7 @@ func serve(args []string) error {
 	defer stop()
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("homeapps listening", "addr", srv.Addr, "hostman", hm.BaseURL(), "custom_apps", apps.Path(), "version", version.String())
+		log.Info("homeapps listening", "addr", srv.Addr, "apps", apps.Path(), "version", version.String())
 		errc <- srv.ListenAndServe()
 	}()
 	select {

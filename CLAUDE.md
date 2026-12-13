@@ -1,8 +1,9 @@
 # Working in this repository
 
 HomeApps is a launcher for the self-hosted apps on a home network: a Go server
-(`server/`) that reads hosts and apps from HostMan and serves a hand-written
-web client, plus an Android shell (`apps/android`) that opens each app full
+(`server/`) that discovers the apps a host is serving (it scans the host's
+ports), keeps the ones a person picks, and serves a hand-written web client,
+plus an Android shell (`apps/android`) that opens each app full
 screen in its own WebView. `README.md` has the overview and the API.
 
 ## Commands
@@ -10,27 +11,33 @@ screen in its own WebView. `README.md` has the overview and the API.
 ```bash
 make test            # go test -race · node --test web/*.test.mjs · gradle test in apps/android/core
 make vet             # go vet + gofmt check
-make run             # serve against $HOMEAPPS_HOSTMAN with the client read from disk
+make run             # serve with the client read from disk
 make build           # bin/homeapps
 make android         # debug APK (needs the Android SDK)
 ```
 
 ## Rules that shape changes
 
-- **HostMan is the source of truth.** HomeApps keeps no database. Its one
-  piece of state is the custom apps list (`server/internal/custom`, one JSON
-  file in the data directory, written atomically) for addresses HostMan
-  doesn't run. A new kind of data should come from HostMan's API or from the
-  apps themselves (their manifests), not from more local state.
-- **Small, pure, tested components.** `catalog`, `custom.Clean`/`CleanImage`, `manifest` (parsing),
-  `web/assets/view.js` and everything in `apps/android/core` are pure
-  functions with table-driven tests. Keep logic there. The HTTP handlers,
-  `app.js` and the Android `app/` module are glue.
-- **The wire contract is `/api/catalog` and `/api/custom-apps`.** Snake_case,
+- **The apps list is the only state, and a person fills it.** HomeApps keeps
+  no database: one JSON file in the data directory (`server/internal/custom`,
+  written atomically; it and `/api/custom-apps` keep the name from when
+  HostMan listed the rest). Nothing is read from HostMan any more. Discovery
+  (`server/internal/discover`) only reports what a host serves; it never adds.
+  A host is not stored: it is the host name in an app's address.
+- **Discovery stays on the home network.** There is no login, so
+  `/api/discover` must not be a port scanner for the internet: `discover.Private`
+  decides what may be scanned, the address is resolved once and that address
+  is what gets dialled, redirects are followed only on the same host, and one
+  scan runs at a time. Keep all four.
+- **Small, pure, tested components.** `discover.CleanHost`/`Private`/`Classify`,
+  `custom.Clean`/`CleanImage`, `manifest` (parsing), `web/assets/view.js` and
+  everything in `apps/android/core` are pure functions with table-driven
+  tests. Keep logic there. The HTTP handlers, `app.js` and the Android `app/`
+  module are glue.
+- **The wire contract is `/api/custom-apps` and `/api/discover`.** Snake_case,
   explicit `[]` and `null`, `{"error": …}` bodies. `api_test.go` pins it;
-  change it together with `view.js` and `app.js`. Custom apps are fetched
-  separately from the catalog so they work while HostMan is down. Writes take
-  `application/json` only: with no login, that is the CSRF guard.
+  change it together with `view.js` and `app.js`. Writes, a scan included,
+  take `application/json` only: with no login, that is the CSRF guard.
 - **The bridge is input.** `window.HomeAppsNative.open(id, name, url, color,
   icon)` is reachable from JavaScript. `LaunchedApp.from` validates every
   argument, and the shell honours calls only from the configured server's
@@ -45,11 +52,20 @@ make android         # debug APK (needs the Android SDK)
 
 ## Version
 
-`vYEAR.MONTH.PATCH`. `Year`/`Month` live in
-`server/internal/version/version.go` and PATCH is the commit count
-(`scripts/version.sh`). **Before the first commit on a new branch, run `make
-bump-version`**, and never bump again on the same branch. Never read the
-version from the build clock. Don't assert the literal version in tests.
+`vYEAR.MONTH.PATCH`, all from the commit being built, the scheme CountRoster
+and the other sibling apps use: YEAR.MONTH is HEAD's committer date in UTC and
+PATCH is the commit count. There is nothing to bump, and it is never the build
+clock. `scripts/version.sh` is the one place it is assembled (`--ldflags`
+prints the `-X` flags every Go build stamps with); an unstamped `go build`
+reads YEAR.MONTH from the commit time Go embeds and reports patch 0. The count
+needs the full commit graph, so never `--depth 1` anything that feeds a build.
+Don't assert the literal version in tests.
+
+## Developer badge
+
+The round mark in the header (`dev-badge.png`, full screen for three seconds
+on a tap as `dev-badge-full.png`) is the same artwork, keyframes and timing as
+CountRoster's. Change it there first, then copy.
 
 ## Commits
 

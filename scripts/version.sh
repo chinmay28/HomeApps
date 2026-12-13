@@ -2,55 +2,51 @@
 #
 # The one place the app's version number is assembled.
 #
-# Scheme: vYEAR.MONTH.PATCH — a calendar version, where PATCH is the
-# repository's commit count, so `v2026.8.42` is the 42nd commit on the 2026.8
-# line. The month is not zero-padded; that keeps the string valid semver.
+# Scheme: vYEAR.MONTH.PATCH — a calendar version taken entirely from the
+# commit being built, never from the build clock (the same scheme as
+# CountRoster and the other sibling apps):
 #
-#   - YEAR/MONTH are source constants, read out of
-#     server/internal/version/version.go so there is exactly one declaration of
-#     them in the tree. Bump them there when a release line opens; they are not
-#     taken from the build clock, which would move the version without a commit.
-#   - PATCH comes from `git rev-list --count HEAD`, which only exists at build
-#     time: the Go binary gets it stamped in via -ldflags, the Android app gets
-#     it as versionCode. The Makefile, scripts/build-android.sh and the
-#     installer all call this file, so they can never disagree.
+#   - YEAR.MONTH is the month of HEAD's committer date, in UTC (the same
+#     reading Go makes of the vcs.time it embeds, so the two can't disagree at
+#     a month boundary). The version moves to a new month by itself, with the
+#     first commit made in it: there is nothing to bump.
+#   - PATCH is `git rev-list --count HEAD`, the repository's commit count, so
+#     `v2026.8.42` is the 42nd commit, made in August 2026. The count only
+#     grows, which the Android versionCode relies on.
+#
+# The same commit therefore always builds the same version, which is what lets
+# the release workflow refuse a tag that isn't its commit's version. The month
+# is not zero-padded; that keeps the string valid semver.
+#
+# A compiled binary can't ask git, so the Go build is stamped at link time
+# with the flags `--ldflags` prints; the Android app gets the version as
+# versionName/versionCode. The Makefile, scripts/build-android.sh, the
+# installer and the release workflow all call this file, so they can never
+# disagree.
 #
 # Usage:
 #   scripts/version.sh            # print e.g. v2026.8.42
 #   scripts/version.sh --patch    # print just the commit count (42)
-#   scripts/version.sh --bump     # set YEAR.MONTH to this month, UTC — run
-#                                 # before the first commit on a new branch
+#   scripts/version.sh --ldflags  # the -X flags that stamp the Go binary
 #
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." >/dev/null 2>&1 && pwd)"
-VERSION_GO="$ROOT/server/internal/version/version.go"
+VERSION_PKG=github.com/chinmay28/homeapps/server/internal/version
 
-[ -f "$VERSION_GO" ] || { echo "version.sh: cannot find $VERSION_GO" >&2; exit 1; }
-
-# Read `Year`/`Month` out of the Go source that declares them. The pattern is
-# anchored at both ends so it can only match the constant declaration itself,
-# never a mention of the word in a comment.
-read_const() {
-  sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p" "$VERSION_GO" | head -n 1
+# HEAD's committer date as "YEAR MONTH" in UTC, or "0 0" with no git to ask,
+# matching the Go binary's unstamped fallback. GNU date reads the timestamp
+# with -d, BSD date (a Mac) with -r.
+year_month() {
+  local ct ym
+  ct="$(git -C "$ROOT" log -1 --format=%ct HEAD 2>/dev/null || true)"
+  case "$ct" in ''|*[!0-9]*) printf '0 0'; return ;; esac
+  ym="$(date -u -d "@$ct" '+%Y %m' 2>/dev/null || date -u -r "$ct" '+%Y %m')"
+  # 10# reads "08" as eight rather than as bad octal.
+  printf '%s %s' "${ym% *}" "$((10#${ym#* }))"
 }
 
-if [ "${1:-}" = --bump ]; then
-  y="$(date -u +%Y)"; m="$(date -u +%-m)"
-  before="$(read_const Year).$(read_const Month)"
-  sed -i -E "s/^([[:space:]]*Year[[:space:]]*=[[:space:]]*)[0-9]+[[:space:]]*$/\\1$y/; s/^([[:space:]]*Month[[:space:]]*=[[:space:]]*)[0-9]+[[:space:]]*$/\\1$m/" "$VERSION_GO"
-  if [ "$before" = "$y.$m" ]; then echo "version line already $y.$m"; else echo "version line $before -> $y.$m"; fi
-  exit 0
-fi
-
-YEAR="$(read_const Year)"
-MONTH="$(read_const Month)"
-[ -n "$YEAR" ] || { echo "version.sh: could not find Year in $VERSION_GO" >&2; exit 1; }
-[ -n "$MONTH" ] || { echo "version.sh: could not find Month in $VERSION_GO" >&2; exit 1; }
-if [ "$MONTH" -lt 1 ] || [ "$MONTH" -gt 12 ]; then
-  echo "version.sh: Month = $MONTH in $VERSION_GO; want a calendar month (1-12)" >&2
-  exit 1
-fi
+read -r YEAR MONTH <<< "$(year_month)"
 
 # The commit count on HEAD, or 0 when it can't be known — no repo (a tarball,
 # or a COPY that skipped .git), no git, or a *shallow* clone.
@@ -84,11 +80,10 @@ commit_count() {
 
 PATCH="$(commit_count)"
 
-# Must stay byte-identical to version.String() in the Go package. `--patch`
-# stays bare: that one feeds `-ldflags -X` as the value of version.Patch,
-# which is the number alone.
-if [ "${1:-}" = --patch ]; then
-  printf '%s\n' "$PATCH"
-else
-  printf 'v%s.%s.%s\n' "$YEAR" "$MONTH" "$PATCH"
-fi
+# Must stay byte-identical to version.String() in the Go package, which
+# renders the values --ldflags stamps into it.
+case "${1:-}" in
+  --patch)   printf '%s\n' "$PATCH" ;;
+  --ldflags) printf -- '-X %s.Year=%s -X %s.Month=%s -X %s.Patch=%s\n' "$VERSION_PKG" "$YEAR" "$VERSION_PKG" "$MONTH" "$VERSION_PKG" "$PATCH" ;;
+  *)         printf 'v%s.%s.%s\n' "$YEAR" "$MONTH" "$PATCH" ;;
+esac

@@ -1,7 +1,7 @@
-// Package api is HomeApps' HTTP surface: the catalog the launcher draws, the
-// custom apps added by hand, the app icons it learned, and its own health.
-// Decoding and encoding only — the rules live in catalog, custom, branding and
-// hostman.
+// Package api is HomeApps' HTTP surface: the apps on the launcher, discovery
+// of the apps a host is serving, the app icons it learned, and its own health.
+// Decoding and encoding only — the rules live in custom, discover and
+// branding.
 //
 // The JSON is snake_case with explicit [] and null, the convention of the
 // sibling apps; errors are {"error": "..."}.
@@ -15,21 +15,22 @@ import (
 	"errors"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/chinmay28/homeapps/server/internal/branding"
-	"github.com/chinmay28/homeapps/server/internal/catalog"
 	"github.com/chinmay28/homeapps/server/internal/custom"
-	"github.com/chinmay28/homeapps/server/internal/hostman"
+	"github.com/chinmay28/homeapps/server/internal/discover"
 )
 
-// Source is where the hosts and apps come from: a *hostman.Client.
-type Source interface {
-	Overview(ctx context.Context) (*hostman.Overview, error)
-	BaseURL() string
+// Scanner finds the apps a host is serving: a *discover.Scanner.
+type Scanner interface {
+	Scan(ctx context.Context, host string) (discover.Result, error)
 }
 
 // ImageFetcher loads the image at an address and names its media type:
@@ -38,32 +39,29 @@ type ImageFetcher func(ctx context.Context, imageURL string) (data []byte, media
 
 // Server holds the dependencies. Build it with New.
 type Server struct {
-	source     Source
 	custom     *custom.Store
 	brands     *branding.Cache
 	fetchImage ImageFetcher
+	scanner    Scanner
 	version    string
 	log        *slog.Logger
 
-	// Phones poll every few seconds and several can be open at once; one
-	// HostMan call per window answers all of them.
-	mu       sync.Mutex
-	cached   *hostman.Overview
-	cachedAt time.Time
-	maxAge   time.Duration
-	now      func() time.Time
+	// One scan at a time: a scan opens hundreds of connections, and with no
+	// login anyone on the network can ask for one.
+	scanning    sync.Mutex
+	scanTimeout time.Duration
 }
 
-// New returns a server reading HostMan's apps from source and keeping custom
-// apps in apps. fetchImage loads an icon someone gives a custom app by address.
-func New(source Source, apps *custom.Store, brands *branding.Cache, fetchImage ImageFetcher, version string, log *slog.Logger) *Server {
-	return &Server{source: source, custom: apps, brands: brands, fetchImage: fetchImage, version: version, log: log, maxAge: 5 * time.Second, now: time.Now}
+// New returns a server keeping its apps in apps and finding new ones with
+// scanner. fetchImage loads an icon someone gives an app by address.
+func New(apps *custom.Store, brands *branding.Cache, fetchImage ImageFetcher, scanner Scanner, version string, log *slog.Logger) *Server {
+	return &Server{custom: apps, brands: brands, fetchImage: fetchImage, scanner: scanner, version: version, log: log, scanTimeout: 2 * time.Minute}
 }
 
 // Routes mounts the API on mux.
 func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
-	mux.HandleFunc("GET /api/catalog", s.handleCatalog)
+	mux.HandleFunc("POST /api/discover", s.handleDiscover)
 	mux.HandleFunc("GET /api/icons/{key}", s.handleIcon)
 	mux.HandleFunc("GET /api/custom-apps", s.handleCustomList)
 	mux.HandleFunc("POST /api/custom-apps", s.handleCustomAdd)
@@ -79,63 +77,93 @@ func (s *Server) Routes(mux *http.ServeMux) {
 
 // handleHealth names the app as well as its state. Every sibling app answers
 // /api/health with {"status","version"}, so without "app" the Android shell
-// could not tell HomeApps from, say, HostMan when someone types the wrong port.
+// could not tell HomeApps from another app when someone types the wrong port.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"app": "homeapps", "status": "ok", "version": s.version})
 }
 
-type catalogResponse struct {
-	Hosts     []catalog.Host `json:"hosts"`
-	Source    sourceInfo     `json:"source"`
-	FetchedAt time.Time      `json:"fetched_at"`
+// discoverResponse is what a scan found. Added marks an address that is
+// already on the launcher, so the client offers only the new ones.
+type discoverResponse struct {
+	Host      string       `json:"host"`
+	OpenPorts int          `json:"open_ports"`
+	Apps      []discovered `json:"apps"`
 }
 
-type sourceInfo struct {
-	Kind string `json:"kind"`
-	URL  string `json:"url"`
+type discovered struct {
+	Name  string `json:"name"`
+	URL   string `json:"url"`
+	Port  int    `json:"port"`
+	Added bool   `json:"added"`
 }
 
-func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
-	ov, at, err := s.overview(r.Context())
-	if err != nil {
-		s.log.Warn("catalog: hostman unavailable", "err", err)
-		msg := "HostMan is not reachable at " + s.source.BaseURL()
-		if errors.Is(err, hostman.ErrUnauthorized) {
-			msg = "HostMan asked for a PIN and the one HomeApps has is missing or wrong"
-		}
-		writeError(w, http.StatusBadGateway, msg)
+// handleDiscover scans one host for apps and reports them. It adds nothing:
+// the client shows the list and posts the ones a person picks to
+// /api/custom-apps. Like every write here it takes JSON only, so a page on
+// another site cannot start a scan through a visitor's browser.
+func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Host string `json:"host"`
+	}
+	if !readJSON(w, r, 4<<10, &body, `{"host": …}`) {
 		return
 	}
-	c := catalog.Build(ov)
-	for i := range c.Hosts {
-		for j := range c.Hosts[i].Apps {
-			app := &c.Hosts[i].Apps[j]
-			app.Icon, app.Color = s.brand(app.URL)
+	if !s.scanning.TryLock() {
+		writeError(w, http.StatusConflict, "HomeApps is already scanning a host; try again in a minute")
+		return
+	}
+	defer s.scanning.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.scanTimeout)
+	defer cancel()
+	started := time.Now()
+	res, err := s.scanner.Scan(ctx, body.Host)
+	switch {
+	case errors.Is(err, discover.ErrInvalid):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, discover.ErrNotLocal):
+		writeError(w, http.StatusBadRequest, "HomeApps only scans hosts on the home network, and that one is not")
+		return
+	case errors.Is(err, discover.ErrUnresolved):
+		writeError(w, http.StatusBadRequest, "HomeApps cannot find a host by that name")
+		return
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "the scan took too long and was stopped")
+		return
+	case err != nil:
+		// The client went away; nobody is left to read an answer.
+		s.log.Info("discover: scan ended early", "host", body.Host, "err", err)
+		writeError(w, http.StatusServiceUnavailable, "the scan was stopped")
+		return
+	}
+	s.log.Info("discover: scanned", "host", res.Host, "open_ports", res.Open, "apps", len(res.Apps), "took", time.Since(started).Round(time.Millisecond))
+
+	known := map[string]bool{}
+	for _, a := range s.custom.List() {
+		known[a.URL] = true
+	}
+	out := discoverResponse{Host: res.Host, OpenPorts: res.Open, Apps: []discovered{}}
+	for _, a := range res.Apps {
+		if isSelf(r.Host, res.Host, a.Port) {
+			continue
 		}
+		out.Apps = append(out.Apps, discovered{Name: a.Name, URL: a.URL, Port: a.Port, Added: known[a.URL]})
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, catalogResponse{
-		Hosts:     c.Hosts,
-		Source:    sourceInfo{Kind: "hostman", URL: s.source.BaseURL()},
-		FetchedAt: at.UTC(),
-	})
+	writeJSON(w, http.StatusOK, out)
 }
 
-// overview returns a recent overview, fetching one if the cached copy is
-// older than maxAge. Holding the lock across the fetch is deliberate: callers
-// arriving mid-fetch wait for that answer instead of starting their own.
-func (s *Server) overview(ctx context.Context) (*hostman.Overview, time.Time, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cached != nil && s.now().Sub(s.cachedAt) < s.maxAge {
-		return s.cached, s.cachedAt, nil
-	}
-	ov, err := s.source.Overview(ctx)
+// isSelf reports whether host:port is the address this request reached
+// HomeApps at: the launcher is not one of its own apps. requestHost is the
+// request's Host header. Pure.
+func isSelf(requestHost, host string, port int) bool {
+	h, p, err := net.SplitHostPort(requestHost)
 	if err != nil {
-		return nil, time.Time{}, err
+		h, p = requestHost, "80"
 	}
-	s.cached, s.cachedAt = ov, s.now()
-	return ov, s.cachedAt, nil
+	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	return strings.EqualFold(h, host) && p == strconv.Itoa(port)
 }
 
 // brand is the icon URL and colour known for an app, either may be "".
@@ -147,8 +175,7 @@ func (s *Server) brand(appURL string) (icon, color string) {
 	return icon, known.Color
 }
 
-// customApp is a custom app on the wire: the stored app plus its branding,
-// with the same field names as a catalog app so the client draws both alike.
+// customApp is an app on the wire: the stored app plus its branding.
 // CustomIcon says the icon is one someone gave it rather than its manifest's.
 type customApp struct {
 	ID         string `json:"id"`
@@ -171,8 +198,7 @@ func (s *Server) wireApp(a custom.App) customApp {
 	return out
 }
 
-// handleCustomList is separate from the catalog on purpose: custom apps do not
-// come from HostMan, so they still list, and open, while HostMan is down.
+// handleCustomList is every app on the launcher, by name.
 func (s *Server) handleCustomList(w http.ResponseWriter, r *http.Request) {
 	apps := s.custom.List()
 	out := make([]customApp, 0, len(apps))
@@ -258,7 +284,7 @@ func (s *Server) handleCustomSetIcon(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		if img.Data, img.Type, err = s.fetchImage(ctx, u); err != nil {
-			s.log.Info("custom apps: icon fetch failed", "url", u, "err", err)
+			s.log.Info("apps: icon fetch failed", "url", u, "err", err)
 			writeError(w, http.StatusBadRequest, "HomeApps could not load a picture from "+u)
 			return
 		}
@@ -312,8 +338,8 @@ func (s *Server) writeCustomError(w http.ResponseWriter, err error) {
 	case errors.Is(err, custom.ErrDuplicate), errors.Is(err, custom.ErrFull):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
-		s.log.Error("custom apps: save failed", "path", s.custom.Path(), "err", err)
-		writeError(w, http.StatusInternalServerError, "HomeApps could not save its custom apps")
+		s.log.Error("apps: save failed", "path", s.custom.Path(), "err", err)
+		writeError(w, http.StatusInternalServerError, "HomeApps could not save its apps")
 	}
 }
 

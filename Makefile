@@ -2,14 +2,11 @@ SHELL := /bin/bash
 GO ?= go
 BIN := bin/homeapps
 
-## The patch number is the commit count; scripts/version.sh works it out and
-## the linker stamps it in. Empty (no git, a shallow clone) leaves the Go
-## default of 0, which reads as "unstamped build".
-VERSION_PKG := github.com/chinmay28/homeapps/server/internal/version
-PATCH := $(shell scripts/version.sh --patch 2>/dev/null)
-LDFLAGS := -s -w $(if $(PATCH),-X $(VERSION_PKG).Patch=$(PATCH))
+## The version (vYEAR.MONTH.<commit count>) comes from the commit being built;
+## scripts/version.sh works it out and the linker stamps it in.
+LDFLAGS := -s -w $(shell scripts/version.sh --ldflags 2>/dev/null)
 
-.PHONY: build test test-installer test-go test-web test-android-core vet fmt run android version bump-version clean
+.PHONY: build test test-installer test-go test-web test-android-core vet fmt run android version clean
 
 ## build: the single static binary, web client embedded
 build:
@@ -39,8 +36,7 @@ vet:
 fmt:
 	cd server && gofmt -w .
 
-## run: serve against a HostMan (HOMEAPPS_HOSTMAN, default http://127.0.0.1:8899),
-## web client read from disk so edits show on reload
+## run: serve with the web client read from disk, so edits show on reload
 run:
 	cd server && $(GO) run ./cmd/homeapps serve --web-dist internal/web/assets
 
@@ -50,11 +46,6 @@ android:
 
 version:
 	@scripts/version.sh
-
-## bump-version: move the version line to this month (UTC); the first commit
-## on a branch does this
-bump-version:
-	@scripts/version.sh --bump
 
 clean:
 	rm -rf bin apps/android/app/build apps/android/core/build
